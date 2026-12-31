@@ -18,6 +18,10 @@ on:
         required: false
         default: "false"
 
+concurrency:
+  group: build-scanner-main
+  cancel-in-progress: false
+
 permissions:
   contents: write
 
@@ -26,6 +30,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: main
 
       - uses: actions/setup-python@v5
         with:
@@ -59,7 +65,14 @@ jobs:
           git add docs/data/scanner_state.json config/universe.json
           if git diff --staged --quiet; then
             echo "No changes"
-          else
-            git commit -m "chore(scanner): update scanner_state.json"
-            git push
+            exit 0
           fi
+          git commit -m "chore(scanner): update scanner_state.json"
+          for i in 1 2 3; do
+            if git push origin HEAD:main; then
+              exit 0
+            fi
+            echo "Push rejected, rebasing (attempt $i)..."
+            git pull --rebase --autostash origin main
+          done
+          git push origin HEAD:main
