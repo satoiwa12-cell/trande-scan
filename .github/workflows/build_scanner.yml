@@ -10,11 +10,15 @@ on:
         required: false
         default: "ALL"
       extra_tickers:
-        description: "追加銘柄（カンマ/空白区切り 例: 9984, 5713）"
+        description: "追加銘柄（カンマ/空白区切り 例: 1321, 5713）"
+        required: false
+        default: ""
+      remove_tickers:
+        description: "削除・除外銘柄（カンマ/空白区切り 例: 9984）"
         required: false
         default: ""
       persist_universe:
-        description: "extra_tickers を config/universe.json へ追記 (true/false)"
+        description: "追加・削除を config/universe.json へ反映 (true/false)"
         required: false
         default: "false"
 
@@ -44,12 +48,15 @@ jobs:
         env:
           SCANNER_SCOPE: ${{ github.event.inputs.scope || 'ALL' }}
           EXTRA_TICKERS: ${{ github.event.inputs.extra_tickers || '' }}
+          REMOVE_TICKERS: ${{ github.event.inputs.remove_tickers || '' }}
           PERSIST_UNIVERSE: ${{ github.event.inputs.persist_universe || 'false' }}
+          JQUANTS_API_KEY: ${{ secrets.JQUANTS_API_KEY }}
         run: |
           ARGS=(
             --scope "$SCANNER_SCOPE"
             --universe config/universe.json
             --extra-tickers "$EXTRA_TICKERS"
+            --remove-tickers "$REMOVE_TICKERS"
             --prev docs/data/scanner_state.json
             --out docs/data/scanner_state.json
           )
