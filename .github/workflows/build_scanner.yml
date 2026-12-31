@@ -9,6 +9,14 @@ on:
         description: "ALL | etf_core | equity_watch"
         required: false
         default: "ALL"
+      extra_tickers:
+        description: "追加銘柄（カンマ/空白区切り 例: 9984, 5713）"
+        required: false
+        default: ""
+      persist_universe:
+        description: "extra_tickers を config/universe.json へ追記 (true/false)"
+        required: false
+        default: "false"
 
 permissions:
   contents: write
@@ -29,17 +37,26 @@ jobs:
       - name: Build scanner_state.json with fallback merge
         env:
           SCANNER_SCOPE: ${{ github.event.inputs.scope || 'ALL' }}
+          EXTRA_TICKERS: ${{ github.event.inputs.extra_tickers || '' }}
+          PERSIST_UNIVERSE: ${{ github.event.inputs.persist_universe || 'false' }}
         run: |
-          python scripts/build_scanner_json.py \
-            --scope "$SCANNER_SCOPE" \
-            --prev docs/data/scanner_state.json \
+          ARGS=(
+            --scope "$SCANNER_SCOPE"
+            --universe config/universe.json
+            --extra-tickers "$EXTRA_TICKERS"
+            --prev docs/data/scanner_state.json
             --out docs/data/scanner_state.json
+          )
+          if [ "$PERSIST_UNIVERSE" = "true" ]; then
+            ARGS+=(--persist-universe)
+          fi
+          python scripts/build_scanner_json.py "${ARGS[@]}"
 
       - name: Commit if changed
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add docs/data/scanner_state.json
+          git add docs/data/scanner_state.json config/universe.json
           if git diff --staged --quiet; then
             echo "No changes"
           else
