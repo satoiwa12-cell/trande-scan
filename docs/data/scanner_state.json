@@ -3,7 +3,7 @@
   "mode": "trend_scanner_alert_only",
   "meta": {
     "as_of_date": "2026-12-31",
-    "generated_at": "2026-12-31T03:34:47.862465+00:00",
+    "generated_at": "2026-12-31T03:37:00.721842+00:00",
     "source": "github_actions_yahoo_finance",
     "sources": {
       "primary_history": "yahoo_finance",
@@ -643,6 +643,58 @@
         7987.0,
         8220.0,
         8136.0
+      ]
+    },
+    {
+      "ticker": "1321",
+      "name": "野村アセットマネジメント株式会社　ＮＥＸＴ　ＦＵＮＤＳ　日経２２５連動型上場投信",
+      "scope": "equity_watch",
+      "role": "extra_watch",
+      "observed_at": "2026-12-30",
+      "stale_days": 1,
+      "price": 636.5999755859375,
+      "rs": {
+        "r5d": 1.51,
+        "r20d": 0.71,
+        "r60d": -10.39,
+        "vs_bench_20d": -1.09
+      },
+      "mtf_stage": {
+        "stage": "STAGE_2_UP",
+        "reason": "price>SMA20>SMA60"
+      },
+      "volatility_squeeze": {
+        "range_ratio_20d": 0.69,
+        "is_squeezed": true
+      },
+      "ma_zscore": 0.18,
+      "breakout": {
+        "is_breakout_20d": false,
+        "squeeze_breakout": false,
+        "ref_high_20d": 641.6
+      },
+      "flags": [],
+      "spark_close_20d": [
+        641.5999755859375,
+        623.9000244140625,
+        620.0999755859375,
+        625.0,
+        618.2999877929688,
+        622.9000244140625,
+        599.9000244140625,
+        610.7999877929688,
+        606.7000122070312,
+        605.2000122070312,
+        621.5999755859375,
+        628.7999877929688,
+        639.9000244140625,
+        636.0,
+        627.0999755859375,
+        632.2000122070312,
+        627.5999755859375,
+        625.0,
+        632.7000122070312,
+        636.5999755859375
       ]
     }
   ]
