@@ -23,6 +23,157 @@
     window.addEventListener("unhandledrejection", (e) => showBootError("unhandledrejection", e.reason));
 
     // =========================================================================
+    // Glossary Data (fallback synced with glossary_v1.json)
+    // =========================================================================
+    const GLOSSARY_V1_FALLBACK = {
+  "schema_version": "1.0.0",
+  "updated_at": "2026-12-31",
+  "layers": [
+    "id",
+    "label",
+    "scope",
+    "summary",
+    "formula_or_rule",
+    "how_to_read",
+    "caveats"
+  ],
+  "entries": [
+    {
+      "id": "alert_only_mode",
+      "label": "Alert-Only 運用モード",
+      "scope": [
+        "COMMON"
+      ],
+      "summary": "自動発注を行わず、監視・初動検知・候補選定に徹するスキャナ契約。最終確認と注文執行は証券アプリ側で手動実施する。",
+      "formula_or_rule": "mode = 'trend_scanner_alert_only' / schema_version = '1.0.0'。UI の選定状態（★）は端末の localStorage に保持する。",
+      "how_to_read": "シグナル点灯を即エントリーの合図にせず、地合い（regime）・鮮度（stale_days）・フラグ（carried_forward/fetch_error）を順に確認してから候補を絞る。選定リストは Actions 起動時の追加・削除欄へ受け渡せる。",
+      "caveats": "スキャナ出力は過去履歴ベースの統計・テクニカル指標であり、板厚・スプレッド・信用規制・決算イベントは反映されない。"
+    },
+    {
+      "id": "mtf_stage",
+      "label": "MTFステージ（STAGE_2_UP / 1_3_BASE / 4_DOWN）",
+      "scope": [
+        "COMMON"
+      ],
+      "summary": "終値と SMA20・SMA60 の位置関係からトレンド段階を4区分へ分類する指標。",
+      "formula_or_rule": "60日未満は UNKNOWN。終値 > SMA20 > SMA60 で STAGE_2_UP、終値 < SMA20 < SMA60 で STAGE_4_DOWN、それ以外は STAGE_1_3_BASE。",
+      "how_to_read": "STAGE_2_UP は順張り優位の主軸、STAGE_1_3_BASE は保ち合い・初動待ち、STAGE_4_DOWN は戻り売り・見送り優先。SQUEEZE や BO_20D と組み合わせて「溜めからの上抜け」を拾うのが基本。",
+      "caveats": "SMA60 基準のため急反発の初動では STAGE_1_3_BASE に留まることがある。carried_forward 時は直前正常値時点のステージが引き継がれる。"
+    },
+    {
+      "id": "rs_horizons",
+      "label": "RS（r5d / r20d / r60d）",
+      "scope": [
+        "COMMON"
+      ],
+      "summary": "5営業日・20営業日・60営業日の騰落率。短期の資金流入から中期の持続力までを多期間で把握する。",
+      "formula_or_rule": "(当日終値 / N営業日前終値 - 1) * 100（小数第2位丸め）。履歴不足時は null。",
+      "how_to_read": "r20d を基本ソート軸にしつつ、r5d の加速と r60d の方向性を照合する。r60d がマイナスでも r5d/r20d がプラスへ転じている場合は自律反発・底打ち候補、全期間プラスなら主導枠として扱いやすい。",
+      "caveats": "Yahoo Finance 6mo 取得の欠損や分割・分配落ち境界では短期率が歪むことがある。レバレッジ／インバース型は期間が伸びるほど減衰影響が混ざる。"
+    },
+    {
+      "id": "vs_bench_20d",
+      "label": "vs_bench_20d（対ベンチマーク20日差）",
+      "scope": [
+        "COMMON"
+      ],
+      "summary": "基準ベンチマーク（1306）に対する20営業日騰落率の超過幅。地合い補正後の相対強さを示す。",
+      "formula_or_rule": "対象 r20d - benchmark(1306) r20d（どちらか欠損時は null）。",
+      "how_to_read": "プラス圏は市場平均超えの資金集積、マイナス圏は劣後を示す。Range_Chop や下落相場でも vs_bench_20d がプラスを維持している銘柄は、反発局面で先導しやすい。",
+      "caveats": "ベンチマーク（1306）取得失敗時は算出不能になるため、meta.warnings の benchmark_fetch_failed をあわせて確認する。"
+    },
+    {
+      "id": "volatility_squeeze",
+      "label": "volatility_squeeze（SQUEEZE / range_ratio_20d）",
+      "scope": [
+        "COMMON"
+      ],
+      "summary": "直近値幅の収縮度合いを測る指標。エネルギー蓄積（ボラティリティ圧縮）の検知に使う。",
+      "formula_or_rule": "直近20日レンジ比率の平均に対する直近比率を算出。range_ratio_20d <= 0.7 で is_squeezed = true。算出不能時は { range_ratio_20d: null, is_squeezed: false }。",
+      "how_to_read": "SQUEEZE 単独は「方向未定の圧縮」。STAGE_2_UP や BO_20D と重なると初動ブレイクの注目度が上がり、STAGE_4_DOWN と重なると下抜け警戒対象になる。",
+      "caveats": "出来高・売買代金の裏付けは別軸のため、極端に薄い銘柄では ratio が低くても実需が伴わないことがある。"
+    },
+    {
+      "id": "breakout",
+      "label": "breakout（BO_20D / SQ_BREAKOUT / ref_high_20d）",
+      "scope": [
+        "COMMON"
+      ],
+      "summary": "直近20営業日高値（当日を除く高値基準）に対するブレイク判定と、Squeeze 併用フラグ。",
+      "formula_or_rule": "closes[-21:-1] の最大値を ref_high_20d とし、last >= ref_high_20d で is_breakout_20d = true。is_squeezed との積で squeeze_breakout を算出。21本未満は null。",
+      "how_to_read": "SQ_BREAKOUT は収縮後の上抜け初動として最優先で確認する。BO_20D は既存トレンドの継続確認に使い、直前高値付近でのヒゲ戻し（ダマシ）がないか終値ベースで再確認する。",
+      "caveats": "終値基準（adjclose ベース）で算出するため、場中の瞬間ブレイクや分割調整後の水準差に注意する。"
+    },
+    {
+      "id": "ma_zscore",
+      "label": "ma_zscore（Z:過熱圏 / 中立 / 押し目圏）",
+      "scope": [
+        "COMMON"
+      ],
+      "summary": "SMA20 乖離率の60日分布における相対位置（Zスコア）。追いかけ買いの過熱感や押し目水準を測る。",
+      "formula_or_rule": "過去60日間の SMA20 乖離率系列から平均・標準偏差を算出し標準化。UI では z >= 1.5 を過熱圏、z <= -1.0 を押し目圏、それ以外を中立、欠損を Z:欠損と表示。",
+      "how_to_read": "BO_20D であっても Z:過熱圏なら利確・分割打診を優先し、STAGE_2_UP かつ Z:押し目圏／中立ならリスクを取りやすい。逆張り拾いは STAGE_4_DOWN を除外してから検討する。",
+      "caveats": "急騰直後は Z 値が張り付きやすく、「過熱＝即反転」とは限らない。欠損時はサンプル不足を疑う。"
+    },
+    {
+      "id": "regime",
+      "label": "regime（Trend_Calm / Range_Chop / HighVol_Stress）",
+      "scope": [
+        "COMMON"
+      ],
+      "summary": "ベンチマーク（1306）のステージとボラティリティ比率から判定する市場地合いレジーム。",
+      "formula_or_rule": "ベンチマークの range_ratio_20d >= 1.5 で HighVol_Stress、STAGE_2_UP で Trend_Calm、それ以外は Range_Chop。",
+      "how_to_read": "Trend_Calm はブレイク追随・選定枠の拡大、Range_Chop は選別強化・短期回転、HighVol_Stress はサイズ縮小とキャッシュ比率優先が基本方針になる。",
+      "caveats": "単一ベンチマーク（1306）の日次指標に基づくため、セクター偏重や為替急変の細部までは拾いきれない。"
+    },
+    {
+      "id": "macro_ratios",
+      "label": "macro_ratios（GOLD_1540/TOPIX_1306 等）",
+      "scope": [
+        "COMMON"
+      ],
+      "summary": "防御資産と株式ベンチマークの比率。リスク回避需要や相対資金配分の傾きを確認する補助指標。",
+      "formula_or_rule": "1540 終値 / 1306 終値（小数第4位丸め）。算出不能時は配列から省略。",
+      "how_to_read": "比率上昇は金優位（守備・インフレ/地政学ヘッジ）、低下は株式優位を示唆する。regime と合わせて見ることで、指数が横ばいでも内部の資金退避に気づきやすい。",
+      "caveats": "水準の絶対値（例: 41台など）は価格単位や分割・基準価額の影響を受けるため、前日比・推移方向で読む。"
+    },
+    {
+      "id": "stale_data",
+      "label": "stale_days / stale_data（鮮度警告）",
+      "scope": [
+        "COMMON"
+      ],
+      "summary": "基準日（as_of_date）と銘柄の最新観測日（observed_at）の乖離日数および遅延フラグ。",
+      "formula_or_rule": "stale_days >= 2（または flags に 'stale_data'）で鮮度警告扱い。UI の「鮮度警告のみ」フィルタで抽出可能。",
+      "how_to_read": "営業日ベースで 1d は通常、2d 以上は取得遅延・休場差・シンボル不整合を疑う。判断前に「Pages JSON再読込」と Actions の実行ログを確認する。",
+      "caveats": "連休・年末年始・祝日跨ぎでは正常系でも日数が伸びることがあるため、warnings や直近コミット時刻と突合する。"
+    },
+    {
+      "id": "carried_forward_fetch_error",
+      "label": "carried_forward / fetch_error（前回値保持・取得失敗）",
+      "scope": [
+        "COMMON"
+      ],
+      "summary": "Yahoo Finance 取得失敗時に直前正常値を維持したことを示す復旧フラグ群。",
+      "formula_or_rule": "既存銘柄の取得失敗時に prev_items を引き継ぎ、flags に fetch_error と carried_forward を付与。新規銘柄の初回失敗は items から除外し meta.warnings に記録。",
+      "how_to_read": "carried_forward が付いたカードは「最新終値ではない参考値」として扱い、新規エントリーの根拠から外す。連続する場合はティッカーコード（.T 付与）やレート制限を点検する。",
+      "caveats": "価格・RS・Squeeze が前日以前のまま固定されるため、stale_days とセットで必ず確認する。"
+    },
+    {
+      "id": "universe_dispatch_persistence",
+      "label": "universe.json / extra_tickers / remove_tickers / persist_universe",
+      "scope": [
+        "COMMON"
+      ],
+      "summary": "監視対象マスタの永続管理と、workflow_dispatch による動的追加・削除の制御パラメータ。",
+      "formula_or_rule": "config/universe.json を正本とし、extra_tickers（追加）・remove_tickers（削除、1306 は保護）をマージ。persist_universe=true 時のみ universe.json へ反映コミット。",
+      "how_to_read": "まずは persist_universe=false で挙動・警告を確認し、恒久監視したい銘柄や完全除外したい銘柄だけ true で昇格させる。PAT はブラウザ保存せずメモリのみで扱う。",
+      "caveats": "新規追加銘柄の正式名称は J-Quants 照合や前回値にフォールバックするが、未解決時は仮称や警告が残ることがある。"
+    }
+  ]
+};
+
+    // =========================================================================
     // 1. ScannerCoreMod
     // =========================================================================
     const ScannerCoreMod = (() => {
@@ -418,12 +569,7 @@
     // =========================================================================
     const ScannerUIMod = (() => {
       const REPO_DATA_URL = "./data/scanner_state.json";
-      const GLOSSARY_ITEMS = Object.freeze([
-        { term: "STAGE_2_UP / 1_3_BASE / 4_DOWN", lead: "MTFステージ判定", body: "SMA20/60 の配列と終値位置でトレンド段階を分類します。" },
-        { term: "volatility_squeeze", lead: "値幅収縮", body: "range_ratio_20d <= 0.7 で true。欠損時は { range_ratio_20d: null, is_squeezed: false } に正規化します。" },
-        { term: "breakout", lead: "20日高値ブレイク", body: "is_breakout_20d と squeeze_breakout（Squeeze併用）を併記します。" },
-        { term: "carried_forward / fetch_error", lead: "前回値保持", body: "取得失敗時に直前正常値を維持して carried_forward を付与します。" },
-      ]);
+      const GLOSSARY_DATA_URL = "./data/glossary_v1.json";
 
       function esc(v) {
         return String(v ?? "")
@@ -530,6 +676,9 @@
           @media (min-width:680px) { .ts-metrics { grid-template-columns:repeat(4,minmax(0,1fr)); } }
           .ts-m { background:var(--bg); border:1px solid var(--bd); border-radius:8px; padding:6px 8px; overflow-wrap:anywhere; }
           .ts-snap { display:flex; justify-content:space-between; align-items:center; gap:8px; padding:8px 0; border-bottom:1px solid var(--bd); font-size:12px; }
+          .ts-gloss-grid { display:grid; grid-template-columns:1fr; gap:6px; margin-top:8px; font-size:12px; }
+          .ts-gloss-cell { background:var(--bg); border:1px solid var(--bd); border-radius:8px; padding:8px 10px; overflow-wrap:anywhere; }
+          .ts-gloss-k { font-size:11px; font-weight:800; color:#7dd3fc; margin-bottom:2px; }
         `;
       }
 
@@ -546,6 +695,10 @@
         let ghPersistUniverse = false;
         let patMemory = "";
         let isDispatching = false;
+
+        let glossaryDoc = GLOSSARY_V1_FALLBACK;
+        let glossarySource = "embedded_fallback";
+        let glossaryQuery = "";
 
         let activeTab = "scanner";
         let scopeFilter = "ALL";
@@ -625,6 +778,21 @@
           } finally {
             isFetching = false;
             render();
+          }
+        }
+
+        async function fetchGlossary() {
+          try {
+            const resp = await fetch(`${GLOSSARY_DATA_URL}?t=${Date.now()}`, { method: "GET", cache: "no-store" });
+            if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+            const data = await resp.json();
+            if (Array.isArray(data?.entries) && data.entries.length > 0) {
+              glossaryDoc = data;
+              glossarySource = "pages_json";
+              if (activeTab === "glossary") render();
+            }
+          } catch {
+            glossarySource = "embedded_fallback";
           }
         }
 
@@ -715,14 +883,40 @@
         }
 
         function renderGlossary() {
+          const q = glossaryQuery.trim().toLowerCase();
+          const entries = (glossaryDoc?.entries || []).filter((e) => {
+            if (!q) return true;
+            const hay = `${e.id} ${e.label} ${e.summary} ${e.formula_or_rule} ${e.how_to_read} ${e.caveats}`.toLowerCase();
+            return hay.includes(q);
+          });
           return `
             <div class="ts-card">
-              <div class="ts-title">用語集</div>
-              ${GLOSSARY_ITEMS.map((g) => `
+              <div class="ts-row" style="justify-content:space-between;margin-bottom:8px;">
+                <div class="ts-title" style="margin:0;">用語集（glossary_v1.json / ${entries.length}件）</div>
+                <div class="ts-row">
+                  <span class="ts-badge">source: ${esc(glossarySource)}</span>
+                  <span class="ts-badge">updated: ${esc(glossaryDoc?.updated_at || "-")}</span>
+                </div>
+              </div>
+              <div class="ts-row" style="margin-bottom:10px;">
+                <input type="search" id="ts-glossary-q" value="${esc(glossaryQuery)}" placeholder="用語・計算式・読み方・注意点で検索" style="flex:1 1 240px;" />
+                <button type="button" class="ts-btn" id="ts-glossary-reload">glossary_v1.json 再読込</button>
+              </div>
+              ${entries.length === 0 ? '<div class="ts-sub">一致する用語がありません。</div>' : entries.map((g) => `
                 <div class="ts-item">
-                  <strong>${esc(g.term)}</strong>
-                  <div style="font-size:12px;color:#7dd3fc;margin-top:2px;">${esc(g.lead)}</div>
-                  <div class="ts-sub" style="margin-top:4px;color:#e2e8f0;">${esc(g.body)}</div>
+                  <div class="ts-row" style="justify-content:space-between;">
+                    <strong>${esc(g.label)}</strong>
+                    <div class="ts-row">
+                      <span class="ts-badge">${esc((g.scope || ["COMMON"]).join(", "))}</span>
+                      <span class="ts-sub">${esc(g.id)}</span>
+                    </div>
+                  </div>
+                  <div class="ts-gloss-grid">
+                    <div class="ts-gloss-cell"><div class="ts-gloss-k">summary</div>${esc(g.summary)}</div>
+                    <div class="ts-gloss-cell"><div class="ts-gloss-k">formula_or_rule</div>${esc(g.formula_or_rule)}</div>
+                    <div class="ts-gloss-cell"><div class="ts-gloss-k">how_to_read</div>${esc(g.how_to_read)}</div>
+                    <div class="ts-gloss-cell"><div class="ts-gloss-k">caveats</div>${esc(g.caveats)}</div>
+                  </div>
                 </div>
               `).join("")}
             </div>
@@ -903,7 +1097,17 @@
               render();
             });
           });
-          if (activeTab === "glossary") return;
+          if (activeTab === "glossary") {
+            const gq = container.querySelector("#ts-glossary-q");
+            gq?.addEventListener("input", (e) => {
+              glossaryQuery = e.target.value;
+              render();
+              const el = container.querySelector("#ts-glossary-q");
+              if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); }
+            });
+            container.querySelector("#ts-glossary-reload")?.addEventListener("click", () => fetchGlossary());
+            return;
+          }
 
           const patEl = container.querySelector("#ts-gh-pat");
           if (patEl && patMemory) patEl.value = patMemory;
@@ -1018,6 +1222,7 @@
 
         render();
         fetchFromRepo();
+        fetchGlossary();
       }
 
       return { createScannerUI };
