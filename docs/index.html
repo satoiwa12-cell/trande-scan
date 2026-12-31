@@ -23,7 +23,7 @@
     window.addEventListener("unhandledrejection", (e) => showBootError("unhandledrejection", e.reason));
 
     // =========================================================================
-    // 1. ScannerCoreMod (validation, null-safe normalization, filter/sort)
+    // 1. ScannerCoreMod
     // =========================================================================
     const ScannerCoreMod = (() => {
       const MODE = "trend_scanner_alert_only";
@@ -33,11 +33,7 @@
 
       function deepClone(v) {
         if (typeof structuredClone === "function") {
-          try {
-            return structuredClone(v);
-          } catch {
-            // fallback
-          }
+          try { return structuredClone(v); } catch {}
         }
         return JSON.parse(JSON.stringify(v));
       }
@@ -54,6 +50,11 @@
         return s.replace(/^https:\/\//i, "https://").replace(/^http:\/\//i, "http://");
       }
 
+      function normalizeRepoSlug(raw) {
+        const s = String(raw || "").trim().replace(/^https?:\/\/github\.com\//i, "").replace(/\.git$/i, "").replace(/^\/+|\/+$/g, "");
+        return /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(s) ? s : "";
+      }
+
       function normalizeMeta(meta) {
         const m = meta && typeof meta === "object" ? meta : {};
         const warnings = Array.isArray(m.warnings)
@@ -68,6 +69,15 @@
           benchmark: m.benchmark ?? null,
           macro_ratios: Array.isArray(m.macro_ratios) ? m.macro_ratios : [],
           warnings: warnings.map((w) => String(w)),
+        };
+      }
+
+      function normalizeBreakout(bo) {
+        if (!bo || typeof bo !== "object") return null;
+        return {
+          is_breakout_20d: Boolean(bo.is_breakout_20d),
+          squeeze_breakout: Boolean(bo.squeeze_breakout),
+          ref_high_20d: toFiniteOrNull(bo.ref_high_20d),
         };
       }
 
@@ -93,16 +103,13 @@
             r60d: toFiniteOrNull(rs.r60d),
             vs_bench_20d: toFiniteOrNull(rs.vs_bench_20d),
           },
-          mtf_stage: {
-            stage,
-            reason: String(mtf.reason || ""),
-          },
+          mtf_stage: { stage, reason: String(mtf.reason || "") },
           volatility_squeeze: {
             range_ratio_20d: toFiniteOrNull(sq.range_ratio_20d),
             is_squeezed: Boolean(sq.is_squeezed),
           },
           ma_zscore: toFiniteOrNull(it.ma_zscore),
-          breakout: it.breakout ?? null,
+          breakout: normalizeBreakout(it.breakout),
           flags: Array.isArray(it.flags) ? [...new Set(it.flags.map((f) => String(f)))] : [],
           spark_close_20d: Array.isArray(it.spark_close_20d)
             ? it.spark_close_20d.map(toFiniteOrNull).filter((x) => x !== null)
@@ -123,12 +130,8 @@
       function validateScannerState(state) {
         const errors = [];
         const warnings = [];
-        if (!state || typeof state !== "object") {
-          return { ok: false, errors: ["state must be an object"], warnings };
-        }
-        if (state.mode !== MODE) {
-          errors.push(`mode must be '${MODE}'`);
-        }
+        if (!state || typeof state !== "object") return { ok: false, errors: ["state must be an object"], warnings };
+        if (state.mode !== MODE) errors.push(`mode must be '${MODE}'`);
         if (!Array.isArray(state.items)) {
           errors.push("items must be an array");
         } else {
@@ -148,6 +151,7 @@
         const stage = opts.stage || "ALL";
         const flagFilter = opts.flagFilter || "ALL";
         const onlySqueezed = Boolean(opts.onlySqueezed);
+        const onlyBreakout = Boolean(opts.onlyBreakout);
         const onlyStale = Boolean(opts.onlyStale);
         const onlySelected = Boolean(opts.onlySelected);
         const selectedSet = opts.selectedSet instanceof Set ? opts.selectedSet : new Set();
@@ -158,6 +162,7 @@
           if (scope !== "ALL" && it.scope !== scope) return false;
           if (stage !== "ALL" && it.mtf_stage?.stage !== stage) return false;
           if (onlySqueezed && !it.volatility_squeeze?.is_squeezed) return false;
+          if (onlyBreakout && !it.breakout?.is_breakout_20d) return false;
           if (onlyStale && !((it.stale_days ?? 0) >= 2 || (it.flags || []).includes("stale_data"))) return false;
           if (onlySelected && !selectedSet.has(it.ticker)) return false;
           if (flagFilter !== "ALL" && !(it.flags || []).includes(flagFilter)) return false;
@@ -173,7 +178,6 @@
             const sa = selectedSet.has(a.ticker) ? 1 : 0;
             const sb = selectedSet.has(b.ticker) ? 1 : 0;
             if (sb !== sa) return sb - sa;
-            return (b.rs?.r20d ?? -9999) - (a.rs?.r20d ?? -9999);
           }
           if (sortKey === "rs5") return (b.rs?.r5d ?? -9999) - (a.rs?.r5d ?? -9999);
           if (sortKey === "rs60") return (b.rs?.r60d ?? -9999) - (a.rs?.r60d ?? -9999);
@@ -187,20 +191,14 @@
       }
 
       return {
-        MODE,
-        SCHEMA_VERSION,
-        SCOPES,
-        STAGES,
-        deepClone,
-        normalizeGasUrl,
-        normalizeScannerState,
-        validateScannerState,
-        filterAndSortItems,
+        MODE, SCHEMA_VERSION, SCOPES, STAGES,
+        deepClone, normalizeGasUrl, normalizeRepoSlug,
+        normalizeScannerState, validateScannerState, filterAndSortItems,
       };
     })();
 
     // =========================================================================
-    // 2. ScannerIOMod (JSON export / import / validation)
+    // 2. ScannerIOMod
     // =========================================================================
     const ScannerIOMod = (() => {
       function exportScannerJson(state, options = {}) {
@@ -209,9 +207,7 @@
           schema_version: state?.schema_version || ScannerCoreMod.SCHEMA_VERSION,
           state: ScannerCoreMod.deepClone(state),
         };
-        if (Array.isArray(options.snapshots)) {
-          payload.snapshots = ScannerCoreMod.deepClone(options.snapshots);
-        }
+        if (Array.isArray(options.snapshots)) payload.snapshots = ScannerCoreMod.deepClone(options.snapshots);
         if (Array.isArray(options.selectedTickers)) {
           payload.selected_tickers = [...new Set(options.selectedTickers.map((t) => String(t).trim()).filter(Boolean))];
         }
@@ -219,21 +215,13 @@
       }
 
       function importScannerJson(rawText) {
-        if (typeof rawText !== "string" || !rawText.trim()) {
-          return { ok: false, error: "empty JSON input" };
-        }
+        if (typeof rawText !== "string" || !rawText.trim()) return { ok: false, error: "empty JSON input" };
         let parsed;
-        try {
-          parsed = JSON.parse(rawText);
-        } catch (e) {
-          return { ok: false, error: `JSON parse error: ${e.message}` };
-        }
+        try { parsed = JSON.parse(rawText); } catch (e) { return { ok: false, error: `JSON parse error: ${e.message}` }; }
         const candidate = parsed && typeof parsed === "object" && parsed.state ? parsed.state : parsed;
         const normalized = ScannerCoreMod.normalizeScannerState(candidate);
         const v = ScannerCoreMod.validateScannerState(normalized);
-        if (!v.ok) {
-          return { ok: false, error: `scanner state invalid: ${v.errors.join(", ")}` };
-        }
+        if (!v.ok) return { ok: false, error: `scanner state invalid: ${v.errors.join(", ")}` };
         const selectedTickers = Array.isArray(parsed?.selected_tickers)
           ? [...new Set(parsed.selected_tickers.map((t) => String(t).trim()).filter(Boolean))]
           : null;
@@ -250,7 +238,7 @@
     })();
 
     // =========================================================================
-    // 3. ScannerStorageMod (isolated trend_scanner.* keys, selection + snapshots)
+    // 3. ScannerStorageMod (PAT is NEVER persisted here)
     // =========================================================================
     const ScannerStorageMod = (() => {
       const STORAGE_KEYS = Object.freeze({
@@ -258,27 +246,22 @@
         SNAPSHOTS: "trend_scanner.snapshots.v1",
         GAS_URL: "trend_scanner.gas_url.v1",
         SELECTION: "trend_scanner.selection.v1",
+        GH_REPO: "trend_scanner.gh_repo.v1",
       });
       const MAX_SNAPSHOTS = 10;
+      const DEFAULT_REPO = "satoiwa12-cell/trande-scan";
       const DEFAULT_GAS_URL = "https://script.google.com/macros/s/AKfycbzdN6SSfqysLnfzUHDJ81BJGTQZ1oHFz0hzmzqoHg2yufZzzqX44NPNkuACRdpQtS8Zcg/exec";
 
       function readJsonSafe(storage, key, fallback) {
         const raw = storage.getItem(key);
         if (!raw) return { ok: true, value: fallback, missing: true };
-        try {
-          return { ok: true, value: JSON.parse(raw), missing: false };
-        } catch (e) {
-          return { ok: false, error: `parse failed (${key}): ${e.message}` };
-        }
+        try { return { ok: true, value: JSON.parse(raw), missing: false }; }
+        catch (e) { return { ok: false, error: `parse failed (${key}): ${e.message}` }; }
       }
 
       function writeJsonSafe(storage, key, value) {
-        try {
-          storage.setItem(key, JSON.stringify(value));
-          return { ok: true };
-        } catch (e) {
-          return { ok: false, error: `write failed (${key}): ${e.message}` };
-        }
+        try { storage.setItem(key, JSON.stringify(value)); return { ok: true }; }
+        catch (e) { return { ok: false, error: `write failed (${key}): ${e.message}` }; }
       }
 
       function createScannerStorage(options = {}) {
@@ -331,9 +314,7 @@
           const snap = {
             id: `tsnap-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
             created_at: new Date().toISOString(),
-            label,
-            reason,
-            state: normalized,
+            label, reason, state: normalized,
           };
           const next = [snap, ...cur.snapshots].slice(0, maxSnapshots);
           const w = writeJsonSafe(storage, STORAGE_KEYS.SNAPSHOTS, next);
@@ -361,59 +342,99 @@
         }
 
         function loadGasUrl() {
-          const saved = storage.getItem(STORAGE_KEYS.GAS_URL);
-          return ScannerCoreMod.normalizeGasUrl(saved || DEFAULT_GAS_URL);
+          return ScannerCoreMod.normalizeGasUrl(storage.getItem(STORAGE_KEYS.GAS_URL) || DEFAULT_GAS_URL);
         }
 
         function saveGasUrl(url) {
           storage.setItem(STORAGE_KEYS.GAS_URL, ScannerCoreMod.normalizeGasUrl(url));
         }
 
+        function loadGhRepo() {
+          return ScannerCoreMod.normalizeRepoSlug(storage.getItem(STORAGE_KEYS.GH_REPO) || DEFAULT_REPO) || DEFAULT_REPO;
+        }
+
+        function saveGhRepo(slug) {
+          const norm = ScannerCoreMod.normalizeRepoSlug(slug) || DEFAULT_REPO;
+          storage.setItem(STORAGE_KEYS.GH_REPO, norm);
+          return norm;
+        }
+
         return {
-          loadState,
-          saveState,
-          loadSelection,
-          saveSelection,
-          listSnapshots,
-          saveSnapshot,
-          rollbackToSnapshot,
-          restoreSnapshots,
-          loadGasUrl,
-          saveGasUrl,
+          loadState, saveState, loadSelection, saveSelection,
+          listSnapshots, saveSnapshot, rollbackToSnapshot, restoreSnapshots,
+          loadGasUrl, saveGasUrl, loadGhRepo, saveGhRepo,
         };
       }
 
-      return { STORAGE_KEYS, MAX_SNAPSHOTS, DEFAULT_GAS_URL, createScannerStorage };
+      return { STORAGE_KEYS, MAX_SNAPSHOTS, DEFAULT_REPO, DEFAULT_GAS_URL, createScannerStorage };
     })();
 
     // =========================================================================
-    // 4. ScannerUIMod (Pages JSON primary, GAS fallback, selection & glossary)
+    // 4. ScannerDispatchMod (GitHub Actions workflow_dispatch caller)
+    // =========================================================================
+    const ScannerDispatchMod = (() => {
+      async function dispatchWorkflow({ repo, workflowFile = "build_scanner.yml", ref = "main", pat, inputs }) {
+        const slug = ScannerCoreMod.normalizeRepoSlug(repo);
+        if (!slug) return { ok: false, status: 0, message: "リポジトリ形式が不正です（例: satoiwa12-cell/trande-scan）" };
+        const token = String(pat || "").trim();
+        if (!token) return { ok: false, status: 0, message: "PATを入力してください（Googleパスワードマネージャーから自動入力可）" };
+
+        const url = `https://api.github.com/repos/${slug}/actions/workflows/${encodeURIComponent(workflowFile)}/dispatches`;
+        const resp = await fetch(url, {
+          method: "POST",
+          headers: {
+            "Accept": "application/vnd.github+json",
+            "Authorization": `Bearer ${token}`,
+            "X-GitHub-Api-Version": "2022-11-28",
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            ref: String(ref || "main").trim() || "main",
+            inputs: {
+              scope: String(inputs?.scope || "ALL"),
+              extra_tickers: String(inputs?.extra_tickers || "").trim(),
+              persist_universe: inputs?.persist_universe ? "true" : "false",
+            },
+          }),
+        });
+
+        if (resp.status === 204) {
+          return { ok: true, status: 204, message: "Actions 起動要求を受け付けました（数秒〜数十秒後に「Pages JSON再読込」で確認）" };
+        }
+        let detail = "";
+        try {
+          const body = await resp.json();
+          detail = body?.message ? `: ${body.message}` : "";
+        } catch {}
+        return { ok: false, status: resp.status, message: `Actions 起動失敗 (HTTP ${resp.status}${detail})` };
+      }
+
+      return { dispatchWorkflow };
+    })();
+
+    // =========================================================================
+    // 5. ScannerUIMod
     // =========================================================================
     const ScannerUIMod = (() => {
       const REPO_DATA_URL = "./data/scanner_state.json";
       const GLOSSARY_ITEMS = Object.freeze([
-        { term: "STAGE_2_UP", lead: "上昇トレンド局面", body: "価格 > SMA20 > SMA60 の順並び。押し目・初動監視の主対象です。" },
-        { term: "STAGE_1_3_BASE", lead: "持ち合い・ベース形成／天井圏", body: "移動平均線が交錯している状態。ボラ収縮（Squeeze）と出来高変化を観察します。" },
-        { term: "STAGE_4_DOWN", lead: "下降トレンド局面", body: "価格 < SMA20 < SMA60 の逆並び。ダマシ反発への飛びつきを避ける枠です。" },
-        { term: "volatility_squeeze", lead: "値幅収縮（エネルギー蓄積）", body: "range_ratio_20d <= 0.7 で true。欠損時は { range_ratio_20d: null, is_squeezed: false } に正規化します。" },
-        { term: "carried_forward / fetch_error", lead: "前回値保持・取得失敗フラグ", body: "取得失敗時に直前正常値を維持して carried_forward を付与します。" },
-        { term: "選定ウォッチ（trend_scanner.selection.v1）", lead: "端末ローカルの候補リスト", body: "検索・フィルタで抽出した銘柄を選定（★）し、JSONバックアップへ同梱できます。" },
+        { term: "STAGE_2_UP / 1_3_BASE / 4_DOWN", lead: "MTFステージ判定", body: "SMA20/60 の配列と終値位置でトレンド段階を分類します。" },
+        { term: "volatility_squeeze", lead: "値幅収縮", body: "range_ratio_20d <= 0.7 で true。欠損時は { range_ratio_20d: null, is_squeezed: false } に正規化します。" },
+        { term: "breakout", lead: "20日高値ブレイク", body: "is_breakout_20d と squeeze_breakout（Squeeze併用）を併記します。" },
+        { term: "carried_forward / fetch_error", lead: "前回値保持", body: "取得失敗時に直前正常値を維持して carried_forward を付与します。" },
       ]);
 
       function esc(v) {
         return String(v ?? "")
-          .replaceAll("&", "&amp;")
-          .replaceAll("<", "&lt;")
-          .replaceAll(">", "&gt;")
-          .replaceAll('"', "&quot;");
+          .replaceAll("&", "&amp;").replaceAll("<", "&lt;")
+          .replaceAll(">", "&gt;").replaceAll('"', "&quot;");
       }
 
       function fmtNum(v, suffix = "", decimals = null) {
         if (v === null || v === undefined || v === "") return "null";
         const n = Number(v);
         if (!Number.isFinite(n)) return "null";
-        const text = decimals === null ? String(n) : n.toFixed(decimals);
-        return `${text}${suffix}`;
+        return `${decimals === null ? String(n) : n.toFixed(decimals)}${suffix}`;
       }
 
       function fmtPrice(v) {
@@ -425,9 +446,7 @@
       }
 
       function zScoreGuide(z) {
-        if (z === null || z === undefined || !Number.isFinite(Number(z))) {
-          return { label: "Z:欠損", cls: "ts-Z_NULL" };
-        }
+        if (z === null || z === undefined || !Number.isFinite(Number(z))) return { label: "Z:欠損", cls: "ts-Z_NULL" };
         const n = Number(z);
         if (n >= 1.5) return { label: "Z:過熱圏", cls: "ts-Z_HOT" };
         if (n <= -1.0) return { label: "Z:押し目圏", cls: "ts-Z_DIP" };
@@ -435,12 +454,9 @@
       }
 
       function sparkSvg(values) {
-        if (!Array.isArray(values) || values.length < 2) {
-          return '<span class="ts-sub">spark: -</span>';
-        }
+        if (!Array.isArray(values) || values.length < 2) return '<span class="ts-sub">spark: -</span>';
         const w = 88, h = 24;
-        const min = Math.min(...values);
-        const max = Math.max(...values);
+        const min = Math.min(...values), max = Math.max(...values);
         const span = max - min || 1;
         const pts = values.map((v, i) => {
           const x = (i / (values.length - 1)) * (w - 4) + 2;
@@ -461,8 +477,8 @@
             max-width:960px; margin:0 auto; padding:12px; border-radius:16px; line-height:1.5;
           }
           .ts-card { background:linear-gradient(180deg,var(--surf),var(--muted)); border:1px solid var(--bd); border-radius:14px; padding:14px; margin-bottom:12px; }
-          .ts-title { font-size:17px; font-weight:800; margin:0 0 6px; display:flex; align-items:center; gap:8px; }
-          .ts-title::before { content:""; width:4px; height:18px; border-radius:999px; background:linear-gradient(180deg,var(--acc),#818cf8); }
+          .ts-title { font-size:17px; font-weight:800; margin:0 0 6px; display:flex; align-items:center; gap:8px; overflow-wrap:anywhere; }
+          .ts-title::before { content:""; flex:0 0 4px; width:4px; height:18px; border-radius:999px; background:linear-gradient(180deg,var(--acc),#818cf8); }
           .ts-sub { font-size:12px; color:var(--sub); }
           .ts-row { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
           .ts-tabs { display:flex; gap:8px; margin-top:10px; border-bottom:1px solid var(--bd); padding-bottom:8px; }
@@ -475,7 +491,7 @@
           .ts-app input, .ts-app select, .ts-app textarea {
             background:var(--bg); color:var(--fg); border:1px solid var(--bd2); border-radius:8px; padding:6px 8px; font-size:12px;
           }
-          .ts-url { flex:1 1 280px; min-width:200px; font-family:ui-monospace,Menlo,monospace; }
+          .ts-url { flex:1 1 240px; min-width:180px; font-family:ui-monospace,Menlo,monospace; }
           .ts-textarea { width:100%; min-height:96px; box-sizing:border-box; font-family:ui-monospace,Menlo,monospace; }
           .ts-banner { border-radius:10px; padding:9px 12px; font-size:12px; margin-top:8px; border-left:4px solid var(--acc); background:rgba(56,189,248,.12); }
           .ts-banner.ok { border-left-color:#4ade80; background:rgba(34,197,94,.14); color:#bbf7d0; }
@@ -486,6 +502,7 @@
           .ts-STAGE_1_3_BASE { background:rgba(56,189,248,.16); color:#7dd3fc; border-color:#38bdf8; }
           .ts-STAGE_4_DOWN { background:rgba(244,63,94,.16); color:#fda4af; border-color:#fb7185; }
           .ts-SQ { background:rgba(251,191,36,.16); color:#fde68a; border-color:#fbbf24; }
+          .ts-BO { background:rgba(168,85,247,.2); color:#e9d5ff; border-color:#c084fc; }
           .ts-STALE { background:rgba(148,163,184,.18); color:#e2e8f0; border-color:#94a3b8; }
           .ts-WARN { background:rgba(251,146,60,.18); color:#fed7aa; border-color:#fb923c; }
           .ts-Z_HOT { background:rgba(251,146,60,.18); color:#fdba74; border-color:#fb923c; }
@@ -506,11 +523,20 @@
         let state = ScannerCoreMod.normalizeScannerState(initialState);
         let selectedSet = new Set(storage.loadSelection());
         let gasUrl = storage.loadGasUrl();
+        let ghRepo = storage.loadGhRepo();
+        let ghRef = "main";
+        let ghScope = "ALL";
+        let ghExtraTickers = "";
+        let ghPersistUniverse = false;
+        let patMemory = ""; // メモリのみ保持（localStorage非保存）
+        let isDispatching = false;
+
         let activeTab = "scanner";
         let scopeFilter = "ALL";
         let stageFilter = "ALL";
         let flagFilter = "ALL";
         let onlySqueezed = false;
+        let onlyBreakout = false;
         let onlyStale = false;
         let onlySelected = false;
         let searchQuery = "";
@@ -545,9 +571,7 @@
           state = imp.state;
           storage.saveState(state);
           if (imp.snapshots) storage.restoreSnapshots(imp.snapshots);
-          if (imp.selectedTickers) {
-            selectedSet = new Set(storage.saveSelection(imp.selectedTickers));
-          }
+          if (imp.selectedTickers) selectedSet = new Set(storage.saveSelection(imp.selectedTickers));
           const warnCount = state.meta.warnings.length;
           setBanner(
             warnCount > 0 ? "warn" : "ok",
@@ -560,14 +584,13 @@
           setBanner("info", "GitHub Pages 配信JSONを取得中...");
           render();
           try {
-            const url = `${REPO_DATA_URL}?t=${Date.now()}`;
-            const resp = await fetch(url, { method: "GET", cache: "no-store" });
+            const resp = await fetch(`${REPO_DATA_URL}?t=${Date.now()}`, { method: "GET", cache: "no-store" });
             if (!resp.ok) throw new Error(`Pages HTTP ${resp.status}`);
             const rawText = await resp.text();
             transferJson = rawText;
             await applyImportedJsonText(rawText, "pre_repo_fetch", "pages_json", "Pages JSON取得");
           } catch (err) {
-            setBanner("warn", `Pages JSON取得失敗（${err?.message || String(err)}）。必要ならGASフォールバックを試してください。`);
+            setBanner("warn", `Pages JSON取得失敗（${err?.message || String(err)}）。`);
           } finally {
             isFetching = false;
             render();
@@ -576,11 +599,7 @@
 
         async function fetchFromGasFallback() {
           const baseUrl = ScannerCoreMod.normalizeGasUrl(gasUrl);
-          if (!baseUrl) {
-            setBanner("err", "GASフォールバックURL（.../exec）を入力してください");
-            render();
-            return;
-          }
+          if (!baseUrl) { setBanner("err", "GASフォールバックURLを入力してください"); render(); return; }
           gasUrl = baseUrl;
           storage.saveGasUrl(gasUrl);
           isFetching = true;
@@ -600,10 +619,65 @@
           }
         }
 
+        async function handleDispatchSubmit(e) {
+          e.preventDefault();
+          const patInput = container.querySelector("#ts-gh-pat");
+          if (patInput) patMemory = patInput.value;
+          isDispatching = true;
+          setBanner("info", "GitHub Actions (workflow_dispatch) を起動中...");
+          render();
+          try {
+            const res = await ScannerDispatchMod.dispatchWorkflow({
+              repo: ghRepo,
+              workflowFile: "build_scanner.yml",
+              ref: ghRef,
+              pat: patMemory,
+              inputs: {
+                scope: ghScope,
+                extra_tickers: ghExtraTickers,
+                persist_universe: ghPersistUniverse,
+              },
+            });
+            setBanner(res.ok ? "ok" : "err", res.message);
+          } catch (err) {
+            setBanner("err", `Actions 通信エラー: ${err?.message || String(err)}`);
+          } finally {
+            isDispatching = false;
+            render();
+          }
+        }
+
+        function renderDispatchPanel() {
+          return `
+            <div class="ts-card">
+              <div class="ts-title">GitHub Actions 起動（パスワードマネージャー対応・非保存）</div>
+              <div class="ts-sub" style="margin-bottom:8px;">PATは保存せずメモリのみ保持します。<code>config/universe.json</code> 追記時は <code>persist_universe</code> を ON にしてください。</div>
+              <form id="ts-dispatch-form" autocomplete="on">
+                <div class="ts-row" style="margin-bottom:8px;">
+                  <input type="text" id="ts-gh-username" name="username" autocomplete="username" value="${esc(ghRepo)}" aria-label="GitHub Repository" style="flex:1 1 200px;" placeholder="owner/repo" />
+                  <input type="text" id="ts-gh-ref" value="${esc(ghRef)}" style="width:92px;" placeholder="ref (main)" />
+                  <input type="password" id="ts-gh-pat" name="password" autocomplete="current-password" value="" placeholder="PAT（パスワードマネージャーから入力）" style="flex:1 1 240px;" />
+                  <button type="button" class="ts-btn" id="ts-clear-pat">PAT破棄</button>
+                </div>
+                <div class="ts-row">
+                  <select id="ts-gh-scope">
+                    <option value="ALL" ${ghScope === "ALL" ? "selected" : ""}>scope: ALL</option>
+                    <option value="etf_core" ${ghScope === "etf_core" ? "selected" : ""}>etf_core</option>
+                    <option value="equity_watch" ${ghScope === "equity_watch" ? "selected" : ""}>equity_watch</option>
+                  </select>
+                  <input type="text" id="ts-gh-extra" value="${esc(ghExtraTickers)}" placeholder="追加銘柄（例: 9984, 5713）" style="flex:1 1 180px;" />
+                  <label class="ts-sub"><input type="checkbox" id="ts-gh-persist" ${ghPersistUniverse ? "checked" : ""} /> universe.jsonへ追記</label>
+                  <button type="submit" class="ts-btn ts-btn-pri" id="ts-dispatch-btn" ${isDispatching ? "disabled" : ""}>${isDispatching ? "起動中..." : "Actions 起動"}</button>
+                </div>
+              </form>
+            </div>
+          `;
+        }
+
         function renderGlossary() {
           return `
             <div class="ts-card">
-              <div class="ts-title">用語集（トレンド・初動スキャナ）</div>
+              <div class="ts-title">用語集</div>
               ${GLOSSARY_ITEMS.map((g) => `
                 <div class="ts-item">
                   <strong>${esc(g.term)}</strong>
@@ -622,7 +696,7 @@
               <div class="ts-row" style="justify-content:space-between;">
                 <div class="ts-title" style="margin:0;">選定ウォッチリスト (${selectedItems.length}銘柄)</div>
                 <div class="ts-row">
-                  <button type="button" class="ts-btn" id="ts-copy-selected">選定ティッカーをJSON欄へ</button>
+                  <button type="button" class="ts-btn" id="ts-send-selected-to-dispatch">選定をActions追加欄へ</button>
                   <button type="button" class="ts-btn" id="ts-clear-selected">選定クリア</button>
                 </div>
               </div>
@@ -640,15 +714,9 @@
         function renderScanner() {
           const m = state.meta || {};
           const list = ScannerCoreMod.filterAndSortItems(state.items, {
-            scope: scopeFilter,
-            stage: stageFilter,
-            flagFilter,
-            onlySqueezed,
-            onlyStale,
-            onlySelected,
-            selectedSet,
-            query: searchQuery,
-            sortKey,
+            scope: scopeFilter, stage: stageFilter, flagFilter,
+            onlySqueezed, onlyBreakout, onlyStale, onlySelected,
+            selectedSet, query: searchQuery, sortKey,
           });
           const snaps = storage.listSnapshots().snapshots || [];
           const ratios = Array.isArray(m.macro_ratios) ? m.macro_ratios : [];
@@ -661,11 +729,7 @@
                 <span class="ts-sub">Regime: <strong>${esc(m.regime || "null")}</strong></span>
                 <span class="ts-sub">Source: <strong>${esc(m.source || "-")}</strong></span>
               </div>
-              ${ratios.length ? `
-                <div class="ts-row" style="margin-top:8px;">
-                  ${ratios.map((r) => `<span class="ts-badge">${esc(r.pair || r.name || "ratio")}: ${esc(fmtNum(r.value, "", 4))}</span>`).join("")}
-                </div>
-              ` : ""}
+              ${ratios.length ? `<div class="ts-row" style="margin-top:8px;">${ratios.map((r) => `<span class="ts-badge">${esc(r.pair || r.name || "ratio")}: ${esc(fmtNum(r.value, "", 4))}</span>`).join("")}</div>` : ""}
               ${(m.warnings || []).length ? `<div class="ts-banner warn">meta.warnings: ${esc(m.warnings.join(" / "))}</div>` : ""}
               ${banner ? `<div class="ts-banner ${esc(banner.type)}">${esc(banner.msg)}</div>` : ""}
               <div class="ts-row" style="margin-top:10px;">
@@ -694,18 +758,20 @@
                   <option value="rs60" ${sortKey === "rs60" ? "selected" : ""}>RS 60d 降順</option>
                   <option value="vs_bench" ${sortKey === "vs_bench" ? "selected" : ""}>対ベンチ 20d 降順</option>
                   <option value="squeeze" ${sortKey === "squeeze" ? "selected" : ""}>Squeeze比 昇順</option>
-                  <option value="z_desc" ${sortKey === "z_desc" ? "selected" : ""}>MA Z 降順（過熱順）</option>
-                  <option value="z_asc" ${sortKey === "z_asc" ? "selected" : ""}>MA Z 昇順（押し目順）</option>
+                  <option value="z_desc" ${sortKey === "z_desc" ? "selected" : ""}>MA Z 降順</option>
+                  <option value="z_asc" ${sortKey === "z_asc" ? "selected" : ""}>MA Z 昇順</option>
                   <option value="stale" ${sortKey === "stale" ? "selected" : ""}>鮮度日数 降順</option>
                 </select>
                 <label class="ts-sub"><input type="checkbox" id="ts-only-sel" ${onlySelected ? "checked" : ""} /> 選定のみ</label>
                 <label class="ts-sub"><input type="checkbox" id="ts-only-sq" ${onlySqueezed ? "checked" : ""} /> Squeezeのみ</label>
+                <label class="ts-sub"><input type="checkbox" id="ts-only-bo" ${onlyBreakout ? "checked" : ""} /> 20d高値BOのみ</label>
                 <label class="ts-sub"><input type="checkbox" id="ts-only-stale" ${onlyStale ? "checked" : ""} /> 鮮度警告のみ</label>
                 <input type="search" id="ts-q" value="${esc(searchQuery)}" placeholder="銘柄コード・名称・role検索" style="flex:1 1 180px;" />
               </div>
             </div>
 
             ${renderSelectionBar()}
+            ${renderDispatchPanel()}
 
             <div class="ts-card">
               <div class="ts-title">スキャン一覧 (${list.length} / ${state.items.length})</div>
@@ -715,6 +781,7 @@
                 const hasCarried = (it.flags || []).includes("carried_forward");
                 const hasFetchErr = (it.flags || []).includes("fetch_error");
                 const zGuide = zScoreGuide(it.ma_zscore);
+                const bo = it.breakout;
                 return `
                 <div class="ts-item ${isSelected ? "is-selected" : ""}">
                   <div class="ts-row" style="justify-content:space-between;">
@@ -722,6 +789,7 @@
                       <button type="button" class="ts-btn ${isSelected ? "ts-btn-sel" : ""}" data-toggle-select="${esc(it.ticker)}">${isSelected ? "★ 選定中" : "☆ 選定"}</button>
                       <span class="ts-badge ts-${esc(it.mtf_stage.stage)}">${esc(it.mtf_stage.stage)}</span>
                       ${it.volatility_squeeze.is_squeezed ? '<span class="ts-badge ts-SQ">SQUEEZE</span>' : ""}
+                      ${bo?.squeeze_breakout ? '<span class="ts-badge ts-BO">SQ_BREAKOUT</span>' : (bo?.is_breakout_20d ? '<span class="ts-badge ts-BO">BO_20D</span>' : "")}
                       <span class="ts-badge ${esc(zGuide.cls)}">${esc(zGuide.label)}</span>
                       ${hasCarried ? '<span class="ts-badge ts-WARN">carried_forward</span>' : ""}
                       ${hasFetchErr ? '<span class="ts-badge ts-STAGE_4_DOWN">fetch_error</span>' : ""}
@@ -743,7 +811,7 @@
             </div>
 
             <div class="ts-card">
-              <div class="ts-title">GitHub Pages 配信取得 / GASフォールバック / JSON v1 入出力</div>
+              <div class="ts-title">配信取得 / GASフォールバック / JSON入出力</div>
               <div class="ts-row" style="margin-bottom:8px;">
                 <button type="button" class="ts-btn ts-btn-pri" id="ts-fetch-repo" ${isFetching ? "disabled" : ""}>${isFetching ? "取得中..." : "Pages JSON再読込"}</button>
                 <input type="url" class="ts-url" id="ts-gas-url" value="${esc(gasUrl)}" placeholder="任意: GASフォールバックURL (.../exec)" />
@@ -772,7 +840,7 @@
             <div class="ts-app">
               <div class="ts-card">
                 <div class="ts-title">トレンド・初動スキャナ（Alert-Only）</div>
-                <div class="ts-sub">GitHub Pages 配信JSON優先・選定ウォッチ対応。最終確認・注文執行はSBI証券／楽天証券アプリで手動実施します。</div>
+                <div class="ts-sub">GitHub Pages 配信JSON優先・Actions起動対応。最終確認・注文執行はSBI証券／楽天証券アプリで手動実施します。</div>
                 <div class="ts-tabs" role="tablist">
                   <button type="button" role="tab" aria-selected="${activeTab === "scanner"}" class="ts-tab ${activeTab === "scanner" ? "is-active" : ""}" data-tab="scanner">スキャナ</button>
                   <button type="button" role="tab" aria-selected="${activeTab === "glossary"}" class="ts-tab ${activeTab === "glossary" ? "is-active" : ""}" data-tab="glossary">用語集</button>
@@ -790,12 +858,32 @@
           });
           if (activeTab === "glossary") return;
 
+          const patEl = container.querySelector("#ts-gh-pat");
+          if (patEl && patMemory) patEl.value = patMemory;
+          patEl?.addEventListener("input", (e) => { patMemory = e.target.value; });
+
+          container.querySelector("#ts-dispatch-form")?.addEventListener("submit", handleDispatchSubmit);
+          container.querySelector("#ts-gh-username")?.addEventListener("input", (e) => {
+            ghRepo = storage.saveGhRepo(e.target.value);
+          });
+          container.querySelector("#ts-gh-ref")?.addEventListener("input", (e) => { ghRef = e.target.value; });
+          container.querySelector("#ts-gh-scope")?.addEventListener("change", (e) => { ghScope = e.target.value; });
+          container.querySelector("#ts-gh-extra")?.addEventListener("input", (e) => { ghExtraTickers = e.target.value; });
+          container.querySelector("#ts-gh-persist")?.addEventListener("change", (e) => { ghPersistUniverse = Boolean(e.target.checked); });
+          container.querySelector("#ts-clear-pat")?.addEventListener("click", () => {
+            patMemory = "";
+            if (patEl) patEl.value = "";
+            setBanner("ok", "メモリ上のPATを破棄しました");
+            render();
+          });
+
           container.querySelector("#ts-scope")?.addEventListener("change", (e) => { scopeFilter = e.target.value; render(); });
           container.querySelector("#ts-stage")?.addEventListener("change", (e) => { stageFilter = e.target.value; render(); });
           container.querySelector("#ts-flag")?.addEventListener("change", (e) => { flagFilter = e.target.value; render(); });
           container.querySelector("#ts-sort")?.addEventListener("change", (e) => { sortKey = e.target.value; render(); });
           container.querySelector("#ts-only-sel")?.addEventListener("change", (e) => { onlySelected = Boolean(e.target.checked); render(); });
           container.querySelector("#ts-only-sq")?.addEventListener("change", (e) => { onlySqueezed = Boolean(e.target.checked); render(); });
+          container.querySelector("#ts-only-bo")?.addEventListener("change", (e) => { onlyBreakout = Boolean(e.target.checked); render(); });
           container.querySelector("#ts-only-stale")?.addEventListener("change", (e) => { onlyStale = Boolean(e.target.checked); render(); });
           container.querySelector("#ts-q")?.addEventListener("input", (e) => {
             searchQuery = e.target.value;
@@ -815,9 +903,9 @@
             setBanner("ok", "選定ウォッチリストをクリアしました");
             render();
           });
-          container.querySelector("#ts-copy-selected")?.addEventListener("click", () => {
-            transferJson = JSON.stringify({ selected_tickers: [...selectedSet] }, null, 2);
-            setBanner("ok", `選定${selectedSet.size}銘柄をJSON欄へ出力しました`);
+          container.querySelector("#ts-send-selected-to-dispatch")?.addEventListener("click", () => {
+            ghExtraTickers = [...selectedSet].join(", ");
+            setBanner("ok", `選定${selectedSet.size}銘柄をActions追加欄へセットしました`);
             render();
           });
 
@@ -831,27 +919,18 @@
           container.querySelector("#ts-transfer")?.addEventListener("input", (e) => { transferJson = e.target.value; });
           container.querySelector("#ts-export")?.addEventListener("click", () => {
             const snaps = storage.listSnapshots().snapshots || [];
-            transferJson = ScannerIOMod.exportScannerJson(state, {
-              snapshots: snaps,
-              selectedTickers: [...selectedSet],
-            }).json;
+            transferJson = ScannerIOMod.exportScannerJson(state, { snapshots: snaps, selectedTickers: [...selectedSet] }).json;
             setBanner("ok", "JSONバックアップ（選定同梱）を生成しました");
             render();
           });
           container.querySelector("#ts-import")?.addEventListener("click", async () => {
-            try {
-              await applyImportedJsonText(transferJson, "pre_import", "manual JSON import", "JSON復元");
-            } catch (err) {
-              setBanner("err", err?.message || String(err));
-            }
+            try { await applyImportedJsonText(transferJson, "pre_import", "manual JSON import", "JSON復元"); }
+            catch (err) { setBanner("err", err?.message || String(err)); }
             render();
           });
           container.querySelector("#ts-download")?.addEventListener("click", () => {
             const snaps = storage.listSnapshots().snapshots || [];
-            const json = ScannerIOMod.exportScannerJson(state, {
-              snapshots: snaps,
-              selectedTickers: [...selectedSet],
-            }).json;
+            const json = ScannerIOMod.exportScannerJson(state, { snapshots: snaps, selectedTickers: [...selectedSet] }).json;
             const blob = new Blob([json], { type: "application/json" });
             const url = URL.createObjectURL(blob);
             const a = document.createElement("a");
@@ -867,17 +946,13 @@
             btn.addEventListener("click", () => {
               const rb = storage.rollbackToSnapshot(btn.dataset.rollback, state);
               if (!rb.ok) setBanner("err", rb.error);
-              else {
-                state = rb.state;
-                setBanner("ok", `復元完了: ${rb.restored.id}`);
-              }
+              else { state = rb.state; setBanner("ok", `復元完了: ${rb.restored.id}`); }
               render();
             });
           });
         }
 
         render();
-        // 初回起動時に Pages 配信JSONを非ブロッキングで同期（失敗時は seed/localStorage を維持）
         fetchFromRepo();
       }
 
@@ -885,7 +960,7 @@
     })();
 
     // =========================================================================
-    // 5. Bootstrap (seed state with etf_core placeholders)
+    // 6. Bootstrap
     // =========================================================================
     function createSeedState() {
       return {
@@ -900,24 +975,7 @@
           macro_ratios: [],
           warnings: ["サンプル表示中（Pages JSON再読込で更新）"],
         },
-        items: [
-          {
-            ticker: "1540",
-            name: "純金上場信託",
-            scope: "etf_core",
-            role: "hedge_commodity",
-            observed_at: "2026-12-30",
-            stale_days: 1,
-            price: 17340,
-            rs: { r5d: 0.2, r20d: 0.32, r60d: -12.51, vs_bench_20d: -1.48 },
-            mtf_stage: { stage: "STAGE_4_DOWN", reason: "price<SMA20<SMA60" },
-            volatility_squeeze: { range_ratio_20d: 0.86, is_squeezed: false },
-            ma_zscore: 0.02,
-            breakout: null,
-            flags: [],
-            spark_close_20d: [17545, 17340],
-          },
-        ],
+        items: [],
       };
     }
 
@@ -929,12 +987,7 @@
       ScannerUIMod.createScannerUI(appEl, { storage, initialState });
     }
 
-    try {
-      boot();
-    } catch (e) {
-      showBootError("boot", e);
-    }
+    try { boot(); } catch (e) { showBootError("boot", e); }
   </script>
 </body>
 </html>
-
