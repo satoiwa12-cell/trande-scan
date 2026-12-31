@@ -393,6 +393,7 @@
             inputs: {
               scope: String(inputs?.scope || "ALL"),
               extra_tickers: String(inputs?.extra_tickers || "").trim(),
+              remove_tickers: String(inputs?.remove_tickers || "").trim(),
               persist_universe: inputs?.persist_universe ? "true" : "false",
             },
           }),
@@ -428,6 +429,18 @@
         return String(v ?? "")
           .replaceAll("&", "&amp;").replaceAll("<", "&lt;")
           .replaceAll(">", "&gt;").replaceAll('"', "&quot;");
+      }
+
+      function parseTickerSet(raw, benchmark = "1306") {
+        const out = new Set();
+        String(raw || "")
+          .split(/[\s,、;]+/)
+          .map((t) => t.toUpperCase().replace(/\.T$/i, "").trim())
+          .filter(Boolean)
+          .forEach((t) => {
+            if (t !== String(benchmark || "1306").toUpperCase()) out.add(t);
+          });
+        return out;
       }
 
       function fmtNum(v, suffix = "", decimals = null) {
@@ -488,6 +501,7 @@
           .ts-btn:disabled { opacity:.55; cursor:not-allowed; }
           .ts-btn-pri { background:linear-gradient(135deg,#0284c7,#2563eb); border-color:#38bdf8; color:#fff; }
           .ts-btn-sel { background:rgba(250,204,21,.18); border-color:#facc15; color:#fef08a; }
+          .ts-btn-del { background:rgba(244,63,94,.16); border-color:#fb7185; color:#fecdd3; }
           .ts-app input, .ts-app select, .ts-app textarea {
             background:var(--bg); color:var(--fg); border:1px solid var(--bd2); border-radius:8px; padding:6px 8px; font-size:12px;
           }
@@ -511,6 +525,7 @@
           .ts-Z_NULL { background:rgba(100,116,139,.14); color:#94a3b8; border-color:#475569; }
           .ts-item { border:1px solid var(--bd); background:var(--elev); border-radius:12px; padding:12px; margin-bottom:8px; }
           .ts-item.is-selected { border-color:#facc15; }
+          .ts-item.is-marked-remove { border-color:#fb7185; }
           .ts-metrics { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:6px; margin-top:8px; font-size:12px; }
           @media (min-width:680px) { .ts-metrics { grid-template-columns:repeat(4,minmax(0,1fr)); } }
           .ts-m { background:var(--bg); border:1px solid var(--bd); border-radius:8px; padding:6px 8px; overflow-wrap:anywhere; }
@@ -527,8 +542,9 @@
         let ghRef = "main";
         let ghScope = "ALL";
         let ghExtraTickers = "";
+        let ghRemoveTickers = "";
         let ghPersistUniverse = false;
-        let patMemory = ""; // メモリのみ保持（localStorage非保存）
+        let patMemory = "";
         let isDispatching = false;
 
         let activeTab = "scanner";
@@ -556,11 +572,26 @@
         function setBanner(type, msg) { banner = { type, msg }; }
 
         function toggleSelect(ticker) {
-          const t = String(ticker || "").trim();
+          const t = String(ticker || "").trim().toUpperCase();
           if (!t) return;
           if (selectedSet.has(t)) selectedSet.delete(t);
           else selectedSet.add(t);
           selectedSet = new Set(storage.saveSelection([...selectedSet]));
+          render();
+        }
+
+        function toggleRemoveCandidate(ticker) {
+          const bench = String(state.meta?.benchmark || "1306").toUpperCase();
+          const t = String(ticker || "").trim().toUpperCase();
+          if (!t || t === bench) {
+            setBanner("warn", `ベンチマーク ${bench} は削除対象にできません`);
+            render();
+            return;
+          }
+          const set = parseTickerSet(ghRemoveTickers, bench);
+          if (set.has(t)) set.delete(t);
+          else set.add(t);
+          ghRemoveTickers = [...set].join(", ");
           render();
         }
 
@@ -623,6 +654,10 @@
           e.preventDefault();
           const patInput = container.querySelector("#ts-gh-pat");
           if (patInput) patMemory = patInput.value;
+          if (ghPersistUniverse && ghRemoveTickers.trim()) {
+            const ok = window.confirm(`universe.json へ反映（persist_universe=true）します。削除対象: ${ghRemoveTickers.trim()}。続行しますか？`);
+            if (!ok) return;
+          }
           isDispatching = true;
           setBanner("info", "GitHub Actions (workflow_dispatch) を起動中...");
           render();
@@ -635,6 +670,7 @@
               inputs: {
                 scope: ghScope,
                 extra_tickers: ghExtraTickers,
+                remove_tickers: ghRemoveTickers,
                 persist_universe: ghPersistUniverse,
               },
             });
@@ -650,8 +686,8 @@
         function renderDispatchPanel() {
           return `
             <div class="ts-card">
-              <div class="ts-title">GitHub Actions 起動（パスワードマネージャー対応・非保存）</div>
-              <div class="ts-sub" style="margin-bottom:8px;">PATは保存せずメモリのみ保持します。<code>config/universe.json</code> 追記時は <code>persist_universe</code> を ON にしてください。</div>
+              <div class="ts-title">GitHub Actions 起動（追加・削除／パスワードマネージャー対応）</div>
+              <div class="ts-sub" style="margin-bottom:8px;">PATはメモリのみ保持。<code>universe.jsonへ反映</code> をONにすると追加・削除を永続化します。</div>
               <form id="ts-dispatch-form" autocomplete="on">
                 <div class="ts-row" style="margin-bottom:8px;">
                   <input type="text" id="ts-gh-username" name="username" autocomplete="username" value="${esc(ghRepo)}" aria-label="GitHub Repository" style="flex:1 1 200px;" placeholder="owner/repo" />
@@ -659,14 +695,18 @@
                   <input type="password" id="ts-gh-pat" name="password" autocomplete="current-password" value="" placeholder="PAT（パスワードマネージャーから入力）" style="flex:1 1 240px;" />
                   <button type="button" class="ts-btn" id="ts-clear-pat">PAT破棄</button>
                 </div>
-                <div class="ts-row">
+                <div class="ts-row" style="margin-bottom:8px;">
                   <select id="ts-gh-scope">
                     <option value="ALL" ${ghScope === "ALL" ? "selected" : ""}>scope: ALL</option>
                     <option value="etf_core" ${ghScope === "etf_core" ? "selected" : ""}>etf_core</option>
                     <option value="equity_watch" ${ghScope === "equity_watch" ? "selected" : ""}>equity_watch</option>
                   </select>
-                  <input type="text" id="ts-gh-extra" value="${esc(ghExtraTickers)}" placeholder="追加銘柄（例: 9984, 5713）" style="flex:1 1 180px;" />
-                  <label class="ts-sub"><input type="checkbox" id="ts-gh-persist" ${ghPersistUniverse ? "checked" : ""} /> universe.jsonへ追記</label>
+                  <input type="text" id="ts-gh-extra" value="${esc(ghExtraTickers)}" placeholder="追加銘柄（例: 1321, 5713）" style="flex:1 1 180px;" />
+                  <input type="text" id="ts-gh-remove" value="${esc(ghRemoveTickers)}" placeholder="削除銘柄（例: 9984）" style="flex:1 1 180px;" />
+                </div>
+                <div class="ts-row">
+                  <label class="ts-sub"><input type="checkbox" id="ts-gh-persist" ${ghPersistUniverse ? "checked" : ""} /> universe.jsonへ反映（追加・削除）</label>
+                  <button type="button" class="ts-btn" id="ts-clear-tickers">追加・削除欄クリア</button>
                   <button type="submit" class="ts-btn ts-btn-pri" id="ts-dispatch-btn" ${isDispatching ? "disabled" : ""}>${isDispatching ? "起動中..." : "Actions 起動"}</button>
                 </div>
               </form>
@@ -696,7 +736,8 @@
               <div class="ts-row" style="justify-content:space-between;">
                 <div class="ts-title" style="margin:0;">選定ウォッチリスト (${selectedItems.length}銘柄)</div>
                 <div class="ts-row">
-                  <button type="button" class="ts-btn" id="ts-send-selected-to-dispatch">選定をActions追加欄へ</button>
+                  <button type="button" class="ts-btn" id="ts-send-selected-to-dispatch">選定を追加欄へ</button>
+                  <button type="button" class="ts-btn ts-btn-del" id="ts-send-selected-to-remove">選定を削除欄へ</button>
                   <button type="button" class="ts-btn" id="ts-clear-selected">選定クリア</button>
                 </div>
               </div>
@@ -713,6 +754,8 @@
 
         function renderScanner() {
           const m = state.meta || {};
+          const bench = String(m.benchmark || "1306").toUpperCase();
+          const removeSet = parseTickerSet(ghRemoveTickers, bench);
           const list = ScannerCoreMod.filterAndSortItems(state.items, {
             scope: scopeFilter, stage: stageFilter, flagFilter,
             onlySqueezed, onlyBreakout, onlyStale, onlySelected,
@@ -776,17 +819,21 @@
             <div class="ts-card">
               <div class="ts-title">スキャン一覧 (${list.length} / ${state.items.length})</div>
               ${list.length === 0 ? '<div class="ts-sub">条件に一致する銘柄がありません。</div>' : list.map((it) => {
+                const tkUpper = String(it.ticker || "").toUpperCase();
                 const isSelected = selectedSet.has(it.ticker);
+                const isRemoveMarked = removeSet.has(tkUpper);
+                const isBench = tkUpper === bench;
                 const isStale = (it.stale_days ?? 0) >= 2 || (it.flags || []).includes("stale_data");
                 const hasCarried = (it.flags || []).includes("carried_forward");
                 const hasFetchErr = (it.flags || []).includes("fetch_error");
                 const zGuide = zScoreGuide(it.ma_zscore);
                 const bo = it.breakout;
                 return `
-                <div class="ts-item ${isSelected ? "is-selected" : ""}">
+                <div class="ts-item ${isSelected ? "is-selected" : ""} ${isRemoveMarked ? "is-marked-remove" : ""}">
                   <div class="ts-row" style="justify-content:space-between;">
                     <div class="ts-row">
                       <button type="button" class="ts-btn ${isSelected ? "ts-btn-sel" : ""}" data-toggle-select="${esc(it.ticker)}">${isSelected ? "★ 選定中" : "☆ 選定"}</button>
+                      ${isBench ? "" : `<button type="button" class="ts-btn ${isRemoveMarked ? "ts-btn-del" : ""}" data-toggle-remove="${esc(it.ticker)}">${isRemoveMarked ? "削除予定" : "削除候補"}</button>`}
                       <span class="ts-badge ts-${esc(it.mtf_stage.stage)}">${esc(it.mtf_stage.stage)}</span>
                       ${it.volatility_squeeze.is_squeezed ? '<span class="ts-badge ts-SQ">SQUEEZE</span>' : ""}
                       ${bo?.squeeze_breakout ? '<span class="ts-badge ts-BO">SQ_BREAKOUT</span>' : (bo?.is_breakout_20d ? '<span class="ts-badge ts-BO">BO_20D</span>' : "")}
@@ -869,7 +916,14 @@
           container.querySelector("#ts-gh-ref")?.addEventListener("input", (e) => { ghRef = e.target.value; });
           container.querySelector("#ts-gh-scope")?.addEventListener("change", (e) => { ghScope = e.target.value; });
           container.querySelector("#ts-gh-extra")?.addEventListener("input", (e) => { ghExtraTickers = e.target.value; });
+          container.querySelector("#ts-gh-remove")?.addEventListener("input", (e) => { ghRemoveTickers = e.target.value; });
           container.querySelector("#ts-gh-persist")?.addEventListener("change", (e) => { ghPersistUniverse = Boolean(e.target.checked); });
+          container.querySelector("#ts-clear-tickers")?.addEventListener("click", () => {
+            ghExtraTickers = "";
+            ghRemoveTickers = "";
+            setBanner("ok", "追加・削除欄をクリアしました");
+            render();
+          });
           container.querySelector("#ts-clear-pat")?.addEventListener("click", () => {
             patMemory = "";
             if (patEl) patEl.value = "";
@@ -895,6 +949,9 @@
           container.querySelectorAll("[data-toggle-select]").forEach((btn) => {
             btn.addEventListener("click", () => toggleSelect(btn.dataset.toggleSelect));
           });
+          container.querySelectorAll("[data-toggle-remove]").forEach((btn) => {
+            btn.addEventListener("click", () => toggleRemoveCandidate(btn.dataset.toggleRemove));
+          });
           container.querySelectorAll("[data-unselect]").forEach((btn) => {
             btn.addEventListener("click", () => toggleSelect(btn.dataset.unselect));
           });
@@ -905,7 +962,14 @@
           });
           container.querySelector("#ts-send-selected-to-dispatch")?.addEventListener("click", () => {
             ghExtraTickers = [...selectedSet].join(", ");
-            setBanner("ok", `選定${selectedSet.size}銘柄をActions追加欄へセットしました`);
+            setBanner("ok", `選定${selectedSet.size}銘柄を追加欄へセットしました`);
+            render();
+          });
+          container.querySelector("#ts-send-selected-to-remove")?.addEventListener("click", () => {
+            const bench = String(state.meta?.benchmark || "1306").toUpperCase();
+            const targets = [...selectedSet].filter((t) => String(t).toUpperCase() !== bench);
+            ghRemoveTickers = targets.join(", ");
+            setBanner("warn", `${targets.length}銘柄を削除欄へセットしました（${bench}は除外）`);
             render();
           });
 
