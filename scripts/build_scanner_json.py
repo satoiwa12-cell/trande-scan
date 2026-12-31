@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import re
 import urllib.parse
 import urllib.request
@@ -44,12 +45,11 @@ def uniq_flags(flags: list[str]) -> list[str]:
     return out
 
 
-def parse_extra_tickers(raw: str, default_scope: str) -> tuple[list[dict], list[str]]:
+def parse_ticker_list(raw: str) -> tuple[list[str], list[str]]:
     if not raw or not raw.strip():
         return [], []
-    scope = default_scope if default_scope in ("etf_core", "equity_watch") else "equity_watch"
     tokens = re.split(r"[\s,、;]+", raw.strip())
-    added: list[dict] = []
+    tickers: list[str] = []
     warnings: list[str] = []
     seen: set[str] = set()
     for tok in tokens:
@@ -57,18 +57,28 @@ def parse_extra_tickers(raw: str, default_scope: str) -> tuple[list[dict], list[
         if not t:
             continue
         if not TICKER_RE.match(t):
-            warnings.append(f"invalid_extra_ticker:{tok}")
+            warnings.append(f"invalid_ticker:{tok}")
             continue
         if t in seen:
             continue
         seen.add(t)
-        added.append({
+        tickers.append(t)
+    return tickers, warnings
+
+
+def parse_extra_tickers(raw: str, default_scope: str) -> tuple[list[dict], list[str]]:
+    tickers, warnings = parse_ticker_list(raw)
+    scope = default_scope if default_scope in ("etf_core", "equity_watch") else "equity_watch"
+    added = [
+        {
             "ticker": t,
             "yf_symbol": f"{t}.T",
             "name": f"追加銘柄 {t}",
             "scope": scope,
             "role": "extra_watch",
-        })
+        }
+        for t in tickers
+    ]
     return added, warnings
 
 
@@ -102,6 +112,75 @@ def save_universe(path_str: str, benchmark: str, items: list[dict]) -> None:
     p.parent.mkdir(parents=True, exist_ok=True)
     payload = {"benchmark": benchmark, "items": items}
     p.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def fetch_jquants_master_names(api_key: str, warnings: list[str]) -> dict[str, str]:
+    key = (api_key or "").strip()
+    if not key:
+        return {}
+    url = "https://api.jquants.com/v2/equities/master"
+    req = urllib.request.Request(
+        url,
+        headers={
+            "x-api-key": key,
+            "Accept": "application/json",
+            "User-Agent": "Mozilla/5.0",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except Exception as exc:
+        warnings.append(f"jquants_master_failed:{exc}")
+        return {}
+
+    rows = data.get("data") or data.get("info") or []
+    names: dict[str, str] = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        code = str(row.get("Code") or row.get("code") or "").strip().upper()
+        if len(code) == 5 and code.endswith("0"):
+            code = code[:4]
+        name = str(
+            row.get("CoName")
+            or row.get("CompanyName")
+            or row.get("name")
+            or ""
+        ).strip()
+        if code and name:
+            names[code] = name
+    return names
+
+
+def resolve_item_names(
+    items: list[dict],
+    prev_items: dict[str, dict],
+    api_key: str,
+    warnings: list[str],
+) -> list[dict]:
+    unresolved = [
+        it for it in items
+        if it.get("role") == "extra_watch" or str(it.get("name", "")).startswith("追加銘柄 ")
+    ]
+    jq_names = fetch_jquants_master_names(api_key, warnings) if unresolved else {}
+
+    resolved: list[dict] = []
+    for it in items:
+        row = dict(it)
+        ticker = row["ticker"]
+        prev_name = str((prev_items.get(ticker) or {}).get("name") or "").strip()
+        current_name = str(row.get("name") or "").strip()
+
+        if current_name and not current_name.startswith("追加銘柄 "):
+            resolved.append(row)
+            continue
+        if prev_name and not prev_name.startswith("追加銘柄 "):
+            row["name"] = prev_name
+        elif ticker in jq_names:
+            row["name"] = jq_names[ticker]
+        resolved.append(row)
+    return resolved
 
 
 def fetch_yahoo_daily(symbol: str, range_str: str = "6mo") -> dict:
@@ -258,18 +337,22 @@ def build_payload(
     benchmark: str,
     universe_items: list[dict],
     extra_items: list[dict],
+    removed_tickers: set[str] | None = None,
     as_of_date: str,
     series_map: dict[str, dict | None],
     prev_items: dict[str, dict],
     warnings: list[str],
 ) -> dict:
+    removed = {t for t in (removed_tickers or set()) if t != benchmark}
     merged_map: dict[str, dict] = {}
     for row in universe_items + extra_items:
         t = row["ticker"]
+        if t in removed:
+            continue
         if t not in merged_map:
             merged_map[t] = dict(row)
     merged_list = list(merged_map.values())
-    extra_tickers = {x["ticker"] for x in extra_items}
+    extra_tickers = {x["ticker"] for x in extra_items if x["ticker"] not in removed}
 
     targets = merged_list if scope == "ALL" else [u for u in merged_list if u["scope"] == scope or u["ticker"] in extra_tickers]
 
@@ -332,7 +415,6 @@ def build_payload(
                     "spark_close_20d": list(prev.get("spark_close_20d") or [])[-20:],
                 })
             else:
-                # 新規銘柄の初回失敗は items から除外し警告のみ記録
                 local_warnings.append(f"new_ticker_fetch_failed:{ticker}")
             continue
 
@@ -391,6 +473,7 @@ def main() -> None:
     parser.add_argument("--scope", default="ALL")
     parser.add_argument("--universe", default="config/universe.json")
     parser.add_argument("--extra-tickers", default="")
+    parser.add_argument("--remove-tickers", default="")
     parser.add_argument("--persist-universe", action="store_true")
     parser.add_argument("--prev", default="docs/data/scanner_state.json")
     parser.add_argument("--out", default="docs/data/scanner_state.json")
@@ -399,19 +482,43 @@ def main() -> None:
     scope = args.scope if args.scope in ("etf_core", "equity_watch", "ALL") else "ALL"
     benchmark, universe_items = load_universe(args.universe)
     extra_items, extra_warnings = parse_extra_tickers(args.extra_tickers, scope)
+    removed_list, remove_warnings = parse_ticker_list(args.remove_tickers)
+    removed_set = {t for t in removed_list if t != benchmark}
+
+    warnings: list[str] = list(extra_warnings) + list(remove_warnings)
+    if benchmark in removed_list:
+        warnings.append(f"benchmark_protected:{benchmark}")
+
+    prev_items = load_prev_items(args.prev)
+    api_key = os.environ.get("JQUANTS_API_KEY", "")
 
     existing_tickers = {x["ticker"] for x in universe_items}
-    new_to_persist = [x for x in extra_items if x["ticker"] not in existing_tickers]
-    if args.persist_universe and new_to_persist:
-        save_universe(args.universe, benchmark, universe_items + new_to_persist)
+    new_to_persist = [x for x in extra_items if x["ticker"] not in existing_tickers and x["ticker"] not in removed_set]
+    new_to_persist = resolve_item_names(new_to_persist, prev_items, api_key, warnings)
 
-    merged_items = universe_items + new_to_persist
-    targets = merged_items if scope == "ALL" else [u for u in merged_items if u["scope"] == scope or u["ticker"] in {x["ticker"] for x in extra_items}]
+    updated_universe = [x for x in universe_items if x["ticker"] not in removed_set] + new_to_persist
+    if args.persist_universe and (new_to_persist or removed_set):
+        save_universe(args.universe, benchmark, updated_universe)
+
+    extra_resolved = resolve_item_names(
+        [x for x in extra_items if x["ticker"] not in removed_set],
+        prev_items,
+        api_key,
+        warnings,
+    )
+
+    merged_map: dict[str, dict] = {}
+    for row in updated_universe + extra_resolved:
+        if row["ticker"] not in merged_map:
+            merged_map[row["ticker"]] = row
+    merged_items = list(merged_map.values())
+
+    extra_ticker_set = {x["ticker"] for x in extra_resolved}
+    targets = merged_items if scope == "ALL" else [u for u in merged_items if u["scope"] == scope or u["ticker"] in extra_ticker_set]
     fetch_list = targets if any(u["ticker"] == benchmark for u in targets) else [
         {"ticker": benchmark, "yf_symbol": f"{benchmark}.T", "name": benchmark, "scope": "etf_core", "role": "benchmark_equity"}
     ] + targets
 
-    warnings: list[str] = list(extra_warnings)
     series_map: dict[str, dict | None] = {}
     for u in fetch_list:
         ticker = u["ticker"]
@@ -424,12 +531,12 @@ def main() -> None:
             warnings.append(f"fetch_failed:{ticker}:{exc}")
 
     as_of_date = datetime.now(JST).strftime("%Y-%m-%d")
-    prev_items = load_prev_items(args.prev)
     payload = build_payload(
         scope=scope,
         benchmark=benchmark,
-        universe_items=universe_items,
-        extra_items=extra_items,
+        universe_items=updated_universe,
+        extra_items=extra_resolved,
+        removed_tickers=removed_set,
         as_of_date=as_of_date,
         series_map=series_map,
         prev_items=prev_items,
