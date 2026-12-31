@@ -1,1 +1,940 @@
+<!doctype html>
+<html lang="ja" translate="no">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="google" content="notranslate" />
+  <title>トレンド・初動スキャナ（Alert-Only）</title>
+</head>
+<body>
+  <div id="app"></div>
+  <pre id="boot-error" style="display:none;color:#fda4af;background:#2a0d16;border:1px solid #fb7185;border-radius:10px;padding:12px;margin:12px;font-size:12px;white-space:pre-wrap;"></pre>
+
+  <script type="module">
+    const appEl = document.getElementById("app");
+    const errEl = document.getElementById("boot-error");
+
+    function showBootError(label, err) {
+      errEl.style.display = "block";
+      errEl.textContent = `[${label}]\n${err?.stack || err?.message || String(err)}`;
+    }
+
+    window.addEventListener("error", (e) => showBootError("window.error", e.error || e.message));
+    window.addEventListener("unhandledrejection", (e) => showBootError("unhandledrejection", e.reason));
+
+    // =========================================================================
+    // 1. ScannerCoreMod (validation, null-safe normalization, filter/sort)
+    // =========================================================================
+    const ScannerCoreMod = (() => {
+      const MODE = "trend_scanner_alert_only";
+      const SCHEMA_VERSION = "1.0.0";
+      const SCOPES = Object.freeze(["etf_core", "equity_watch"]);
+      const STAGES = Object.freeze(["STAGE_2_UP", "STAGE_1_3_BASE", "STAGE_4_DOWN", "UNKNOWN"]);
+
+      function deepClone(v) {
+        if (typeof structuredClone === "function") {
+          try {
+            return structuredClone(v);
+          } catch {
+            // fallback
+          }
+        }
+        return JSON.parse(JSON.stringify(v));
+      }
+
+      function toFiniteOrNull(v) {
+        if (v === null || v === undefined || v === "") return null;
+        const n = Number(v);
+        return Number.isFinite(n) ? n : null;
+      }
+
+      function normalizeGasUrl(url) {
+        const s = String(url || "").trim();
+        if (!s) return "";
+        return s.replace(/^https:\/\//i, "https://").replace(/^http:\/\//i, "http://");
+      }
+
+      function normalizeMeta(meta) {
+        const m = meta && typeof meta === "object" ? meta : {};
+        const warnings = Array.isArray(m.warnings)
+          ? m.warnings
+          : (Array.isArray(m["警告"]) ? m["警告"] : []);
+        return {
+          as_of_date: String(m.as_of_date || ""),
+          generated_at: String(m.generated_at || ""),
+          source: String(m.source || "unknown"),
+          sources: m.sources && typeof m.sources === "object" ? m.sources : null,
+          regime: m.regime ?? null,
+          benchmark: m.benchmark ?? null,
+          macro_ratios: Array.isArray(m.macro_ratios) ? m.macro_ratios : [],
+          warnings: warnings.map((w) => String(w)),
+        };
+      }
+
+      function normalizeItem(raw) {
+        const it = raw && typeof raw === "object" ? raw : {};
+        const rs = it.rs && typeof it.rs === "object" ? it.rs : {};
+        const mtf = it.mtf_stage && typeof it.mtf_stage === "object" ? it.mtf_stage : {};
+        const sq = it.volatility_squeeze && typeof it.volatility_squeeze === "object" ? it.volatility_squeeze : {};
+        const stageRaw = String(mtf.stage || "UNKNOWN");
+        const stage = STAGES.includes(stageRaw) ? stageRaw : "UNKNOWN";
+
+        return {
+          ticker: String(it.ticker || "").trim(),
+          name: String(it.name || it.ticker || "").trim(),
+          scope: SCOPES.includes(it.scope) ? it.scope : "etf_core",
+          role: String(it.role || "sector_cycle"),
+          observed_at: String(it.observed_at || ""),
+          stale_days: toFiniteOrNull(it.stale_days),
+          price: toFiniteOrNull(it.price),
+          rs: {
+            r5d: toFiniteOrNull(rs.r5d),
+            r20d: toFiniteOrNull(rs.r20d),
+            r60d: toFiniteOrNull(rs.r60d),
+            vs_bench_20d: toFiniteOrNull(rs.vs_bench_20d),
+          },
+          mtf_stage: {
+            stage,
+            reason: String(mtf.reason || ""),
+          },
+          volatility_squeeze: {
+            range_ratio_20d: toFiniteOrNull(sq.range_ratio_20d),
+            is_squeezed: Boolean(sq.is_squeezed),
+          },
+          ma_zscore: toFiniteOrNull(it.ma_zscore),
+          breakout: it.breakout ?? null,
+          flags: Array.isArray(it.flags) ? [...new Set(it.flags.map((f) => String(f)))] : [],
+          spark_close_20d: Array.isArray(it.spark_close_20d)
+            ? it.spark_close_20d.map(toFiniteOrNull).filter((x) => x !== null)
+            : [],
+        };
+      }
+
+      function normalizeScannerState(raw) {
+        const src = raw && typeof raw === "object" ? raw : {};
+        return {
+          schema_version: String(src.schema_version || SCHEMA_VERSION),
+          mode: MODE,
+          meta: normalizeMeta(src.meta),
+          items: Array.isArray(src.items) ? src.items.map(normalizeItem).filter((x) => x.ticker) : [],
+        };
+      }
+
+      function validateScannerState(state) {
+        const errors = [];
+        const warnings = [];
+        if (!state || typeof state !== "object") {
+          return { ok: false, errors: ["state must be an object"], warnings };
+        }
+        if (state.mode !== MODE) {
+          errors.push(`mode must be '${MODE}'`);
+        }
+        if (!Array.isArray(state.items)) {
+          errors.push("items must be an array");
+        } else {
+          const seen = new Set();
+          state.items.forEach((it, idx) => {
+            const t = String(it?.ticker || "").trim();
+            if (!t) errors.push(`items[${idx}]: missing ticker`);
+            else if (seen.has(t)) warnings.push(`duplicate ticker: ${t}`);
+            else seen.add(t);
+          });
+        }
+        return { ok: errors.length === 0, errors, warnings };
+      }
+
+      function filterAndSortItems(items, opts = {}) {
+        const scope = opts.scope || "ALL";
+        const stage = opts.stage || "ALL";
+        const flagFilter = opts.flagFilter || "ALL";
+        const onlySqueezed = Boolean(opts.onlySqueezed);
+        const onlyStale = Boolean(opts.onlyStale);
+        const onlySelected = Boolean(opts.onlySelected);
+        const selectedSet = opts.selectedSet instanceof Set ? opts.selectedSet : new Set();
+        const query = String(opts.query || "").trim().toLowerCase();
+        const sortKey = opts.sortKey || "rs20";
+
+        const filtered = (items || []).filter((it) => {
+          if (scope !== "ALL" && it.scope !== scope) return false;
+          if (stage !== "ALL" && it.mtf_stage?.stage !== stage) return false;
+          if (onlySqueezed && !it.volatility_squeeze?.is_squeezed) return false;
+          if (onlyStale && !((it.stale_days ?? 0) >= 2 || (it.flags || []).includes("stale_data"))) return false;
+          if (onlySelected && !selectedSet.has(it.ticker)) return false;
+          if (flagFilter !== "ALL" && !(it.flags || []).includes(flagFilter)) return false;
+          if (query) {
+            const hay = `${it.ticker} ${it.name} ${it.role} ${(it.flags || []).join(" ")}`.toLowerCase();
+            if (!hay.includes(query)) return false;
+          }
+          return true;
+        });
+
+        return filtered.sort((a, b) => {
+          if (sortKey === "selected") {
+            const sa = selectedSet.has(a.ticker) ? 1 : 0;
+            const sb = selectedSet.has(b.ticker) ? 1 : 0;
+            if (sb !== sa) return sb - sa;
+            return (b.rs?.r20d ?? -9999) - (a.rs?.r20d ?? -9999);
+          }
+          if (sortKey === "rs5") return (b.rs?.r5d ?? -9999) - (a.rs?.r5d ?? -9999);
+          if (sortKey === "rs60") return (b.rs?.r60d ?? -9999) - (a.rs?.r60d ?? -9999);
+          if (sortKey === "vs_bench") return (b.rs?.vs_bench_20d ?? -9999) - (a.rs?.vs_bench_20d ?? -9999);
+          if (sortKey === "squeeze") return (a.volatility_squeeze?.range_ratio_20d ?? 9999) - (b.volatility_squeeze?.range_ratio_20d ?? 9999);
+          if (sortKey === "stale") return (b.stale_days ?? -1) - (a.stale_days ?? -1);
+          if (sortKey === "z_desc") return (b.ma_zscore ?? -9999) - (a.ma_zscore ?? -9999);
+          if (sortKey === "z_asc") return (a.ma_zscore ?? 9999) - (b.ma_zscore ?? 9999);
+          return (b.rs?.r20d ?? -9999) - (a.rs?.r20d ?? -9999);
+        });
+      }
+
+      return {
+        MODE,
+        SCHEMA_VERSION,
+        SCOPES,
+        STAGES,
+        deepClone,
+        normalizeGasUrl,
+        normalizeScannerState,
+        validateScannerState,
+        filterAndSortItems,
+      };
+    })();
+
+    // =========================================================================
+    // 2. ScannerIOMod (JSON export / import / validation)
+    // =========================================================================
+    const ScannerIOMod = (() => {
+      function exportScannerJson(state, options = {}) {
+        const payload = {
+          exported_at: new Date().toISOString(),
+          schema_version: state?.schema_version || ScannerCoreMod.SCHEMA_VERSION,
+          state: ScannerCoreMod.deepClone(state),
+        };
+        if (Array.isArray(options.snapshots)) {
+          payload.snapshots = ScannerCoreMod.deepClone(options.snapshots);
+        }
+        if (Array.isArray(options.selectedTickers)) {
+          payload.selected_tickers = [...new Set(options.selectedTickers.map((t) => String(t).trim()).filter(Boolean))];
+        }
+        return { ok: true, json: JSON.stringify(payload, null, 2), payload };
+      }
+
+      function importScannerJson(rawText) {
+        if (typeof rawText !== "string" || !rawText.trim()) {
+          return { ok: false, error: "empty JSON input" };
+        }
+        let parsed;
+        try {
+          parsed = JSON.parse(rawText);
+        } catch (e) {
+          return { ok: false, error: `JSON parse error: ${e.message}` };
+        }
+        const candidate = parsed && typeof parsed === "object" && parsed.state ? parsed.state : parsed;
+        const normalized = ScannerCoreMod.normalizeScannerState(candidate);
+        const v = ScannerCoreMod.validateScannerState(normalized);
+        if (!v.ok) {
+          return { ok: false, error: `scanner state invalid: ${v.errors.join(", ")}` };
+        }
+        const selectedTickers = Array.isArray(parsed?.selected_tickers)
+          ? [...new Set(parsed.selected_tickers.map((t) => String(t).trim()).filter(Boolean))]
+          : null;
+        return {
+          ok: true,
+          state: normalized,
+          warnings: v.warnings,
+          snapshots: Array.isArray(parsed?.snapshots) ? parsed.snapshots : null,
+          selectedTickers,
+        };
+      }
+
+      return { exportScannerJson, importScannerJson };
+    })();
+
+    // =========================================================================
+    // 3. ScannerStorageMod (isolated trend_scanner.* keys, selection + snapshots)
+    // =========================================================================
+    const ScannerStorageMod = (() => {
+      const STORAGE_KEYS = Object.freeze({
+        STATE: "trend_scanner.state.v1",
+        SNAPSHOTS: "trend_scanner.snapshots.v1",
+        GAS_URL: "trend_scanner.gas_url.v1",
+        SELECTION: "trend_scanner.selection.v1",
+      });
+      const MAX_SNAPSHOTS = 10;
+      const DEFAULT_GAS_URL = "https://script.google.com/macros/s/AKfycbzdN6SSfqysLnfzUHDJ81BJGTQZ1oHFz0hzmzqoHg2yufZzzqX44NPNkuACRdpQtS8Zcg/exec";
+
+      function readJsonSafe(storage, key, fallback) {
+        const raw = storage.getItem(key);
+        if (!raw) return { ok: true, value: fallback, missing: true };
+        try {
+          return { ok: true, value: JSON.parse(raw), missing: false };
+        } catch (e) {
+          return { ok: false, error: `parse failed (${key}): ${e.message}` };
+        }
+      }
+
+      function writeJsonSafe(storage, key, value) {
+        try {
+          storage.setItem(key, JSON.stringify(value));
+          return { ok: true };
+        } catch (e) {
+          return { ok: false, error: `write failed (${key}): ${e.message}` };
+        }
+      }
+
+      function createScannerStorage(options = {}) {
+        const storage = options.storage || globalThis.localStorage;
+        const maxSnapshots = Math.max(1, Number(options.maxSnapshots) || MAX_SNAPSHOTS);
+
+        function loadState() {
+          const res = readJsonSafe(storage, STORAGE_KEYS.STATE, null);
+          if (!res.ok) return { ok: false, state: null, error: res.error };
+          if (res.missing || !res.value) return { ok: true, state: null, missing: true };
+          const normalized = ScannerCoreMod.normalizeScannerState(res.value);
+          const v = ScannerCoreMod.validateScannerState(normalized);
+          if (!v.ok) return { ok: false, state: null, error: v.errors.join(", ") };
+          return { ok: true, state: normalized };
+        }
+
+        function saveState(nextState) {
+          const normalized = ScannerCoreMod.normalizeScannerState(nextState);
+          const v = ScannerCoreMod.validateScannerState(normalized);
+          if (!v.ok) return { ok: false, error: v.errors.join(", ") };
+          const w = writeJsonSafe(storage, STORAGE_KEYS.STATE, normalized);
+          if (!w.ok) return w;
+          return { ok: true, state: normalized };
+        }
+
+        function loadSelection() {
+          const res = readJsonSafe(storage, STORAGE_KEYS.SELECTION, []);
+          if (!res.ok || !Array.isArray(res.value)) return [];
+          return [...new Set(res.value.map((t) => String(t).trim()).filter(Boolean))];
+        }
+
+        function saveSelection(tickers) {
+          const clean = [...new Set((tickers || []).map((t) => String(t).trim()).filter(Boolean))];
+          writeJsonSafe(storage, STORAGE_KEYS.SELECTION, clean);
+          return clean;
+        }
+
+        function listSnapshots() {
+          const res = readJsonSafe(storage, STORAGE_KEYS.SNAPSHOTS, []);
+          if (!res.ok) return { ok: false, snapshots: [], error: res.error };
+          return { ok: true, snapshots: Array.isArray(res.value) ? res.value : [] };
+        }
+
+        function saveSnapshot(state, label = "manual", reason = "") {
+          const normalized = ScannerCoreMod.normalizeScannerState(state);
+          const v = ScannerCoreMod.validateScannerState(normalized);
+          if (!v.ok) return { ok: false, error: `snapshot blocked: ${v.errors.join(", ")}` };
+          const cur = listSnapshots();
+          if (!cur.ok) return cur;
+          const snap = {
+            id: `tsnap-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            created_at: new Date().toISOString(),
+            label,
+            reason,
+            state: normalized,
+          };
+          const next = [snap, ...cur.snapshots].slice(0, maxSnapshots);
+          const w = writeJsonSafe(storage, STORAGE_KEYS.SNAPSHOTS, next);
+          if (!w.ok) return w;
+          return { ok: true, snapshot: snap };
+        }
+
+        function rollbackToSnapshot(snapshotId, currentFallback = null) {
+          const cur = listSnapshots();
+          if (!cur.ok) return cur;
+          const target = cur.snapshots.find((s) => s.id === snapshotId);
+          if (!target?.state) return { ok: false, error: `snapshot not found: ${snapshotId}` };
+          if (currentFallback) saveSnapshot(currentFallback, "pre_rollback", `to ${snapshotId}`);
+          const saved = saveState(target.state);
+          if (!saved.ok) return saved;
+          return { ok: true, state: saved.state, restored: target };
+        }
+
+        function restoreSnapshots(snaps) {
+          if (!Array.isArray(snaps)) return;
+          const valid = snaps
+            .filter((s) => s?.state && ScannerCoreMod.validateScannerState(ScannerCoreMod.normalizeScannerState(s.state)).ok)
+            .slice(0, maxSnapshots);
+          writeJsonSafe(storage, STORAGE_KEYS.SNAPSHOTS, valid);
+        }
+
+        function loadGasUrl() {
+          const saved = storage.getItem(STORAGE_KEYS.GAS_URL);
+          return ScannerCoreMod.normalizeGasUrl(saved || DEFAULT_GAS_URL);
+        }
+
+        function saveGasUrl(url) {
+          storage.setItem(STORAGE_KEYS.GAS_URL, ScannerCoreMod.normalizeGasUrl(url));
+        }
+
+        return {
+          loadState,
+          saveState,
+          loadSelection,
+          saveSelection,
+          listSnapshots,
+          saveSnapshot,
+          rollbackToSnapshot,
+          restoreSnapshots,
+          loadGasUrl,
+          saveGasUrl,
+        };
+      }
+
+      return { STORAGE_KEYS, MAX_SNAPSHOTS, DEFAULT_GAS_URL, createScannerStorage };
+    })();
+
+    // =========================================================================
+    // 4. ScannerUIMod (Pages JSON primary, GAS fallback, selection & glossary)
+    // =========================================================================
+    const ScannerUIMod = (() => {
+      const REPO_DATA_URL = "./data/scanner_state.json";
+      const GLOSSARY_ITEMS = Object.freeze([
+        { term: "STAGE_2_UP", lead: "上昇トレンド局面", body: "価格 > SMA20 > SMA60 の順並び。押し目・初動監視の主対象です。" },
+        { term: "STAGE_1_3_BASE", lead: "持ち合い・ベース形成／天井圏", body: "移動平均線が交錯している状態。ボラ収縮（Squeeze）と出来高変化を観察します。" },
+        { term: "STAGE_4_DOWN", lead: "下降トレンド局面", body: "価格 < SMA20 < SMA60 の逆並び。ダマシ反発への飛びつきを避ける枠です。" },
+        { term: "volatility_squeeze", lead: "値幅収縮（エネルギー蓄積）", body: "range_ratio_20d <= 0.7 で true。欠損時は { range_ratio_20d: null, is_squeezed: false } に正規化します。" },
+        { term: "carried_forward / fetch_error", lead: "前回値保持・取得失敗フラグ", body: "取得失敗時に直前正常値を維持して carried_forward を付与します。" },
+        { term: "選定ウォッチ（trend_scanner.selection.v1）", lead: "端末ローカルの候補リスト", body: "検索・フィルタで抽出した銘柄を選定（★）し、JSONバックアップへ同梱できます。" },
+      ]);
+
+      function esc(v) {
+        return String(v ?? "")
+          .replaceAll("&", "&amp;")
+          .replaceAll("<", "&lt;")
+          .replaceAll(">", "&gt;")
+          .replaceAll('"', "&quot;");
+      }
+
+      function fmtNum(v, suffix = "", decimals = null) {
+        if (v === null || v === undefined || v === "") return "null";
+        const n = Number(v);
+        if (!Number.isFinite(n)) return "null";
+        const text = decimals === null ? String(n) : n.toFixed(decimals);
+        return `${text}${suffix}`;
+      }
+
+      function fmtPrice(v) {
+        if (v === null || v === undefined || v === "") return "null";
+        const n = Number(v);
+        if (!Number.isFinite(n)) return "null";
+        const decimals = Math.abs(n) >= 1000 ? 0 : 2;
+        return n.toLocaleString("ja-JP", { minimumFractionDigits: 0, maximumFractionDigits: decimals });
+      }
+
+      function zScoreGuide(z) {
+        if (z === null || z === undefined || !Number.isFinite(Number(z))) {
+          return { label: "Z:欠損", cls: "ts-Z_NULL" };
+        }
+        const n = Number(z);
+        if (n >= 1.5) return { label: "Z:過熱圏", cls: "ts-Z_HOT" };
+        if (n <= -1.0) return { label: "Z:押し目圏", cls: "ts-Z_DIP" };
+        return { label: "Z:中立", cls: "ts-Z_MID" };
+      }
+
+      function sparkSvg(values) {
+        if (!Array.isArray(values) || values.length < 2) {
+          return '<span class="ts-sub">spark: -</span>';
+        }
+        const w = 88, h = 24;
+        const min = Math.min(...values);
+        const max = Math.max(...values);
+        const span = max - min || 1;
+        const pts = values.map((v, i) => {
+          const x = (i / (values.length - 1)) * (w - 4) + 2;
+          const y = h - 3 - ((v - min) / span) * (h - 6);
+          return `${x.toFixed(1)},${y.toFixed(1)}`;
+        }).join(" ");
+        const color = values[values.length - 1] >= values[0] ? "#4ade80" : "#fb7185";
+        return `<svg width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" aria-label="20日推移"><polyline fill="none" stroke="${color}" stroke-width="1.8" points="${pts}" /></svg>`;
+      }
+
+      function styles() {
+        return `
+          .ts-app {
+            --bg:#0b101b; --surf:#121a2a; --elev:#182235; --muted:#0f1624;
+            --bd:#24324a; --bd2:#3b4f72; --fg:#f1f5f9; --sub:#94a3b8; --acc:#38bdf8;
+            font-family:"Inter","Noto Sans JP",system-ui,sans-serif; color:var(--fg);
+            background:radial-gradient(circle at top,#152036 0%,var(--bg) 58%);
+            max-width:960px; margin:0 auto; padding:12px; border-radius:16px; line-height:1.5;
+          }
+          .ts-card { background:linear-gradient(180deg,var(--surf),var(--muted)); border:1px solid var(--bd); border-radius:14px; padding:14px; margin-bottom:12px; }
+          .ts-title { font-size:17px; font-weight:800; margin:0 0 6px; display:flex; align-items:center; gap:8px; }
+          .ts-title::before { content:""; width:4px; height:18px; border-radius:999px; background:linear-gradient(180deg,var(--acc),#818cf8); }
+          .ts-sub { font-size:12px; color:var(--sub); }
+          .ts-row { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
+          .ts-tabs { display:flex; gap:8px; margin-top:10px; border-bottom:1px solid var(--bd); padding-bottom:8px; }
+          .ts-tab { border:1px solid var(--bd2); background:var(--muted); color:var(--sub); border-radius:10px; padding:7px 14px; font-size:13px; font-weight:800; cursor:pointer; }
+          .ts-tab.is-active { background:linear-gradient(135deg,#0ea5e9,#2563eb); border-color:#7dd3fc; color:#fff; }
+          .ts-btn { border:1px solid var(--bd2); background:var(--elev); color:var(--fg); border-radius:9px; padding:7px 11px; font-size:12px; font-weight:700; cursor:pointer; }
+          .ts-btn:disabled { opacity:.55; cursor:not-allowed; }
+          .ts-btn-pri { background:linear-gradient(135deg,#0284c7,#2563eb); border-color:#38bdf8; color:#fff; }
+          .ts-btn-sel { background:rgba(250,204,21,.18); border-color:#facc15; color:#fef08a; }
+          .ts-app input, .ts-app select, .ts-app textarea {
+            background:var(--bg); color:var(--fg); border:1px solid var(--bd2); border-radius:8px; padding:6px 8px; font-size:12px;
+          }
+          .ts-url { flex:1 1 280px; min-width:200px; font-family:ui-monospace,Menlo,monospace; }
+          .ts-textarea { width:100%; min-height:96px; box-sizing:border-box; font-family:ui-monospace,Menlo,monospace; }
+          .ts-banner { border-radius:10px; padding:9px 12px; font-size:12px; margin-top:8px; border-left:4px solid var(--acc); background:rgba(56,189,248,.12); }
+          .ts-banner.ok { border-left-color:#4ade80; background:rgba(34,197,94,.14); color:#bbf7d0; }
+          .ts-banner.warn { border-left-color:#fbbf24; background:rgba(245,158,11,.15); color:#fde68a; }
+          .ts-banner.err { border-left-color:#fb7185; background:rgba(244,63,94,.15); color:#fda4af; }
+          .ts-badge { display:inline-block; font-size:11px; font-weight:800; padding:2px 8px; border-radius:999px; border:1px solid var(--bd2); background:var(--muted); color:var(--fg); }
+          .ts-STAGE_2_UP { background:rgba(34,197,94,.16); color:#86efac; border-color:#4ade80; }
+          .ts-STAGE_1_3_BASE { background:rgba(56,189,248,.16); color:#7dd3fc; border-color:#38bdf8; }
+          .ts-STAGE_4_DOWN { background:rgba(244,63,94,.16); color:#fda4af; border-color:#fb7185; }
+          .ts-SQ { background:rgba(251,191,36,.16); color:#fde68a; border-color:#fbbf24; }
+          .ts-STALE { background:rgba(148,163,184,.18); color:#e2e8f0; border-color:#94a3b8; }
+          .ts-WARN { background:rgba(251,146,60,.18); color:#fed7aa; border-color:#fb923c; }
+          .ts-Z_HOT { background:rgba(251,146,60,.18); color:#fdba74; border-color:#fb923c; }
+          .ts-Z_DIP { background:rgba(52,211,153,.18); color:#6ee7b7; border-color:#34d399; }
+          .ts-Z_MID { background:rgba(148,163,184,.12); color:#cbd5e1; border-color:#475569; }
+          .ts-Z_NULL { background:rgba(100,116,139,.14); color:#94a3b8; border-color:#475569; }
+          .ts-item { border:1px solid var(--bd); background:var(--elev); border-radius:12px; padding:12px; margin-bottom:8px; }
+          .ts-item.is-selected { border-color:#facc15; }
+          .ts-metrics { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:6px; margin-top:8px; font-size:12px; }
+          @media (min-width:680px) { .ts-metrics { grid-template-columns:repeat(4,minmax(0,1fr)); } }
+          .ts-m { background:var(--bg); border:1px solid var(--bd); border-radius:8px; padding:6px 8px; overflow-wrap:anywhere; }
+          .ts-snap { display:flex; justify-content:space-between; align-items:center; gap:8px; padding:8px 0; border-bottom:1px solid var(--bd); font-size:12px; }
+        `;
+      }
+
+      function createScannerUI(container, deps) {
+        const { storage, initialState } = deps;
+        let state = ScannerCoreMod.normalizeScannerState(initialState);
+        let selectedSet = new Set(storage.loadSelection());
+        let gasUrl = storage.loadGasUrl();
+        let activeTab = "scanner";
+        let scopeFilter = "ALL";
+        let stageFilter = "ALL";
+        let flagFilter = "ALL";
+        let onlySqueezed = false;
+        let onlyStale = false;
+        let onlySelected = false;
+        let searchQuery = "";
+        let sortKey = "rs20";
+        let isFetching = false;
+        let banner = null;
+        let transferJson = "";
+
+        const styleId = "ts-ui-styles";
+        if (typeof document !== "undefined" && !document.getElementById(styleId)) {
+          const el = document.createElement("style");
+          el.id = styleId;
+          el.textContent = styles();
+          document.head.appendChild(el);
+        }
+
+        function setBanner(type, msg) { banner = { type, msg }; }
+
+        function toggleSelect(ticker) {
+          const t = String(ticker || "").trim();
+          if (!t) return;
+          if (selectedSet.has(t)) selectedSet.delete(t);
+          else selectedSet.add(t);
+          selectedSet = new Set(storage.saveSelection([...selectedSet]));
+          render();
+        }
+
+        async function applyImportedJsonText(rawText, label, reason, sourceTag) {
+          const imp = ScannerIOMod.importScannerJson(rawText);
+          if (!imp.ok) throw new Error(imp.error);
+          storage.saveSnapshot(state, label, reason);
+          state = imp.state;
+          storage.saveState(state);
+          if (imp.snapshots) storage.restoreSnapshots(imp.snapshots);
+          if (imp.selectedTickers) {
+            selectedSet = new Set(storage.saveSelection(imp.selectedTickers));
+          }
+          const warnCount = state.meta.warnings.length;
+          setBanner(
+            warnCount > 0 ? "warn" : "ok",
+            `${sourceTag}完了（基準日: ${state.meta.as_of_date || "-"} / ${state.items.length}銘柄 / 警告: ${warnCount}件）`
+          );
+        }
+
+        async function fetchFromRepo() {
+          isFetching = true;
+          setBanner("info", "GitHub Pages 配信JSONを取得中...");
+          render();
+          try {
+            const url = `${REPO_DATA_URL}?t=${Date.now()}`;
+            const resp = await fetch(url, { method: "GET", cache: "no-store" });
+            if (!resp.ok) throw new Error(`Pages HTTP ${resp.status}`);
+            const rawText = await resp.text();
+            transferJson = rawText;
+            await applyImportedJsonText(rawText, "pre_repo_fetch", "pages_json", "Pages JSON取得");
+          } catch (err) {
+            setBanner("warn", `Pages JSON取得失敗（${err?.message || String(err)}）。必要ならGASフォールバックを試してください。`);
+          } finally {
+            isFetching = false;
+            render();
+          }
+        }
+
+        async function fetchFromGasFallback() {
+          const baseUrl = ScannerCoreMod.normalizeGasUrl(gasUrl);
+          if (!baseUrl) {
+            setBanner("err", "GASフォールバックURL（.../exec）を入力してください");
+            render();
+            return;
+          }
+          gasUrl = baseUrl;
+          storage.saveGasUrl(gasUrl);
+          isFetching = true;
+          setBanner("info", "GASフォールバックから取得中...");
+          render();
+          try {
+            const resp = await fetch(baseUrl, { method: "GET", cache: "no-store" });
+            if (!resp.ok) throw new Error(`GAS HTTP ${resp.status}`);
+            const rawText = await resp.text();
+            transferJson = rawText;
+            await applyImportedJsonText(rawText, "pre_gas_fallback", "gas_fallback", "GASフォールバック取得");
+          } catch (err) {
+            setBanner("err", `GAS取得失敗: ${err?.message || String(err)}`);
+          } finally {
+            isFetching = false;
+            render();
+          }
+        }
+
+        function renderGlossary() {
+          return `
+            <div class="ts-card">
+              <div class="ts-title">用語集（トレンド・初動スキャナ）</div>
+              ${GLOSSARY_ITEMS.map((g) => `
+                <div class="ts-item">
+                  <strong>${esc(g.term)}</strong>
+                  <div style="font-size:12px;color:#7dd3fc;margin-top:2px;">${esc(g.lead)}</div>
+                  <div class="ts-sub" style="margin-top:4px;color:#e2e8f0;">${esc(g.body)}</div>
+                </div>
+              `).join("")}
+            </div>
+          `;
+        }
+
+        function renderSelectionBar() {
+          const selectedItems = state.items.filter((it) => selectedSet.has(it.ticker));
+          return `
+            <div class="ts-card">
+              <div class="ts-row" style="justify-content:space-between;">
+                <div class="ts-title" style="margin:0;">選定ウォッチリスト (${selectedItems.length}銘柄)</div>
+                <div class="ts-row">
+                  <button type="button" class="ts-btn" id="ts-copy-selected">選定ティッカーをJSON欄へ</button>
+                  <button type="button" class="ts-btn" id="ts-clear-selected">選定クリア</button>
+                </div>
+              </div>
+              <div class="ts-row" style="margin-top:8px;">
+                ${selectedItems.length === 0
+                  ? '<span class="ts-sub">カード右上の「選定」ボタンで候補を追加できます。</span>'
+                  : selectedItems.map((it) => `
+                    <span class="ts-badge ts-SQ">${esc(it.ticker)} ${esc(it.name)} <button type="button" data-unselect="${esc(it.ticker)}" style="background:none;border:none;color:inherit;cursor:pointer;font-weight:800;">×</button></span>
+                  `).join("")}
+              </div>
+            </div>
+          `;
+        }
+
+        function renderScanner() {
+          const m = state.meta || {};
+          const list = ScannerCoreMod.filterAndSortItems(state.items, {
+            scope: scopeFilter,
+            stage: stageFilter,
+            flagFilter,
+            onlySqueezed,
+            onlyStale,
+            onlySelected,
+            selectedSet,
+            query: searchQuery,
+            sortKey,
+          });
+          const snaps = storage.listSnapshots().snapshots || [];
+          const ratios = Array.isArray(m.macro_ratios) ? m.macro_ratios : [];
+
+          return `
+            <div class="ts-card">
+              <div class="ts-row">
+                <span class="ts-sub">基準日: <strong>${esc(m.as_of_date || "-")}</strong></span>
+                <span class="ts-sub">Benchmark: <strong>${esc(m.benchmark || "null")}</strong></span>
+                <span class="ts-sub">Regime: <strong>${esc(m.regime || "null")}</strong></span>
+                <span class="ts-sub">Source: <strong>${esc(m.source || "-")}</strong></span>
+              </div>
+              ${ratios.length ? `
+                <div class="ts-row" style="margin-top:8px;">
+                  ${ratios.map((r) => `<span class="ts-badge">${esc(r.pair || r.name || "ratio")}: ${esc(fmtNum(r.value, "", 4))}</span>`).join("")}
+                </div>
+              ` : ""}
+              ${(m.warnings || []).length ? `<div class="ts-banner warn">meta.warnings: ${esc(m.warnings.join(" / "))}</div>` : ""}
+              ${banner ? `<div class="ts-banner ${esc(banner.type)}">${esc(banner.msg)}</div>` : ""}
+              <div class="ts-row" style="margin-top:10px;">
+                <select id="ts-scope">
+                  <option value="ALL" ${scopeFilter === "ALL" ? "selected" : ""}>scope: ALL</option>
+                  <option value="etf_core" ${scopeFilter === "etf_core" ? "selected" : ""}>etf_core</option>
+                  <option value="equity_watch" ${scopeFilter === "equity_watch" ? "selected" : ""}>equity_watch</option>
+                </select>
+                <select id="ts-stage">
+                  <option value="ALL" ${stageFilter === "ALL" ? "selected" : ""}>stage: ALL</option>
+                  <option value="STAGE_2_UP" ${stageFilter === "STAGE_2_UP" ? "selected" : ""}>STAGE_2_UP</option>
+                  <option value="STAGE_1_3_BASE" ${stageFilter === "STAGE_1_3_BASE" ? "selected" : ""}>STAGE_1_3_BASE</option>
+                  <option value="STAGE_4_DOWN" ${stageFilter === "STAGE_4_DOWN" ? "selected" : ""}>STAGE_4_DOWN</option>
+                  <option value="UNKNOWN" ${stageFilter === "UNKNOWN" ? "selected" : ""}>UNKNOWN</option>
+                </select>
+                <select id="ts-flag">
+                  <option value="ALL" ${flagFilter === "ALL" ? "selected" : ""}>flag: ALL</option>
+                  <option value="carried_forward" ${flagFilter === "carried_forward" ? "selected" : ""}>carried_forward</option>
+                  <option value="fetch_error" ${flagFilter === "fetch_error" ? "selected" : ""}>fetch_error</option>
+                  <option value="stale_data" ${flagFilter === "stale_data" ? "selected" : ""}>stale_data</option>
+                </select>
+                <select id="ts-sort">
+                  <option value="rs20" ${sortKey === "rs20" ? "selected" : ""}>RS 20d 降順</option>
+                  <option value="selected" ${sortKey === "selected" ? "selected" : ""}>選定優先</option>
+                  <option value="rs5" ${sortKey === "rs5" ? "selected" : ""}>RS 5d 降順</option>
+                  <option value="rs60" ${sortKey === "rs60" ? "selected" : ""}>RS 60d 降順</option>
+                  <option value="vs_bench" ${sortKey === "vs_bench" ? "selected" : ""}>対ベンチ 20d 降順</option>
+                  <option value="squeeze" ${sortKey === "squeeze" ? "selected" : ""}>Squeeze比 昇順</option>
+                  <option value="z_desc" ${sortKey === "z_desc" ? "selected" : ""}>MA Z 降順（過熱順）</option>
+                  <option value="z_asc" ${sortKey === "z_asc" ? "selected" : ""}>MA Z 昇順（押し目順）</option>
+                  <option value="stale" ${sortKey === "stale" ? "selected" : ""}>鮮度日数 降順</option>
+                </select>
+                <label class="ts-sub"><input type="checkbox" id="ts-only-sel" ${onlySelected ? "checked" : ""} /> 選定のみ</label>
+                <label class="ts-sub"><input type="checkbox" id="ts-only-sq" ${onlySqueezed ? "checked" : ""} /> Squeezeのみ</label>
+                <label class="ts-sub"><input type="checkbox" id="ts-only-stale" ${onlyStale ? "checked" : ""} /> 鮮度警告のみ</label>
+                <input type="search" id="ts-q" value="${esc(searchQuery)}" placeholder="銘柄コード・名称・role検索" style="flex:1 1 180px;" />
+              </div>
+            </div>
+
+            ${renderSelectionBar()}
+
+            <div class="ts-card">
+              <div class="ts-title">スキャン一覧 (${list.length} / ${state.items.length})</div>
+              ${list.length === 0 ? '<div class="ts-sub">条件に一致する銘柄がありません。</div>' : list.map((it) => {
+                const isSelected = selectedSet.has(it.ticker);
+                const isStale = (it.stale_days ?? 0) >= 2 || (it.flags || []).includes("stale_data");
+                const hasCarried = (it.flags || []).includes("carried_forward");
+                const hasFetchErr = (it.flags || []).includes("fetch_error");
+                const zGuide = zScoreGuide(it.ma_zscore);
+                return `
+                <div class="ts-item ${isSelected ? "is-selected" : ""}">
+                  <div class="ts-row" style="justify-content:space-between;">
+                    <div class="ts-row">
+                      <button type="button" class="ts-btn ${isSelected ? "ts-btn-sel" : ""}" data-toggle-select="${esc(it.ticker)}">${isSelected ? "★ 選定中" : "☆ 選定"}</button>
+                      <span class="ts-badge ts-${esc(it.mtf_stage.stage)}">${esc(it.mtf_stage.stage)}</span>
+                      ${it.volatility_squeeze.is_squeezed ? '<span class="ts-badge ts-SQ">SQUEEZE</span>' : ""}
+                      <span class="ts-badge ${esc(zGuide.cls)}">${esc(zGuide.label)}</span>
+                      ${hasCarried ? '<span class="ts-badge ts-WARN">carried_forward</span>' : ""}
+                      ${hasFetchErr ? '<span class="ts-badge ts-STAGE_4_DOWN">fetch_error</span>' : ""}
+                      ${isStale ? '<span class="ts-badge ts-STALE">stale_data</span>' : ""}
+                      <strong>${esc(it.ticker)} ${esc(it.name)}</strong>
+                      <span class="ts-sub">(${esc(it.scope)} / ${esc(it.role)})</span>
+                    </div>
+                    <div>${sparkSvg(it.spark_close_20d)}</div>
+                  </div>
+                  <div class="ts-metrics">
+                    <div class="ts-m"><span class="ts-sub">終値 / 鮮度</span><br><strong>${esc(fmtPrice(it.price))}</strong> (${esc(fmtNum(it.stale_days, "d"))})</div>
+                    <div class="ts-m"><span class="ts-sub">RS 5d / 20d / 60d</span><br><strong>${esc(fmtNum(it.rs.r5d, "%"))} / ${esc(fmtNum(it.rs.r20d, "%"))} / ${esc(fmtNum(it.rs.r60d, "%"))}</strong></div>
+                    <div class="ts-m"><span class="ts-sub">対ベンチ20d</span><br><strong>${esc(fmtNum(it.rs.vs_bench_20d, "%"))}</strong></div>
+                    <div class="ts-m"><span class="ts-sub">Squeeze比 / Z</span><br><strong>${esc(fmtNum(it.volatility_squeeze.range_ratio_20d))}</strong> / <strong>${esc(fmtNum(it.ma_zscore))}</strong></div>
+                  </div>
+                </div>
+              `;
+              }).join("")}
+            </div>
+
+            <div class="ts-card">
+              <div class="ts-title">GitHub Pages 配信取得 / GASフォールバック / JSON v1 入出力</div>
+              <div class="ts-row" style="margin-bottom:8px;">
+                <button type="button" class="ts-btn ts-btn-pri" id="ts-fetch-repo" ${isFetching ? "disabled" : ""}>${isFetching ? "取得中..." : "Pages JSON再読込"}</button>
+                <input type="url" class="ts-url" id="ts-gas-url" value="${esc(gasUrl)}" placeholder="任意: GASフォールバックURL (.../exec)" />
+                <button type="button" class="ts-btn" id="ts-fetch-gas" ${isFetching ? "disabled" : ""}>GASフォールバック</button>
+              </div>
+              <div class="ts-row" style="margin-bottom:8px;">
+                <button type="button" class="ts-btn" id="ts-export">JSON出力（選定同梱）</button>
+                <button type="button" class="ts-btn" id="ts-import">JSON読込</button>
+                <button type="button" class="ts-btn" id="ts-download">.json 保存</button>
+              </div>
+              <textarea class="ts-textarea" id="ts-transfer" placeholder="JSON v1 を貼り付け">${esc(transferJson)}</textarea>
+              <div style="margin-top:10px;">
+                ${snaps.length === 0 ? '<div class="ts-sub">スナップショットなし</div>' : snaps.map((s) => `
+                  <div class="ts-snap">
+                    <div><strong>${esc(s.label)}</strong> <span class="ts-sub">${esc(s.id)}</span></div>
+                    <button type="button" class="ts-btn" data-rollback="${esc(s.id)}">復元</button>
+                  </div>
+                `).join("")}
+              </div>
+            </div>
+          `;
+        }
+
+        function render() {
+          container.innerHTML = `
+            <div class="ts-app">
+              <div class="ts-card">
+                <div class="ts-title">トレンド・初動スキャナ（Alert-Only）</div>
+                <div class="ts-sub">GitHub Pages 配信JSON優先・選定ウォッチ対応。最終確認・注文執行はSBI証券／楽天証券アプリで手動実施します。</div>
+                <div class="ts-tabs" role="tablist">
+                  <button type="button" role="tab" aria-selected="${activeTab === "scanner"}" class="ts-tab ${activeTab === "scanner" ? "is-active" : ""}" data-tab="scanner">スキャナ</button>
+                  <button type="button" role="tab" aria-selected="${activeTab === "glossary"}" class="ts-tab ${activeTab === "glossary" ? "is-active" : ""}" data-tab="glossary">用語集</button>
+                </div>
+              </div>
+              ${activeTab === "glossary" ? renderGlossary() : renderScanner()}
+            </div>
+          `;
+
+          container.querySelectorAll("[data-tab]").forEach((btn) => {
+            btn.addEventListener("click", () => {
+              activeTab = btn.dataset.tab === "glossary" ? "glossary" : "scanner";
+              render();
+            });
+          });
+          if (activeTab === "glossary") return;
+
+          container.querySelector("#ts-scope")?.addEventListener("change", (e) => { scopeFilter = e.target.value; render(); });
+          container.querySelector("#ts-stage")?.addEventListener("change", (e) => { stageFilter = e.target.value; render(); });
+          container.querySelector("#ts-flag")?.addEventListener("change", (e) => { flagFilter = e.target.value; render(); });
+          container.querySelector("#ts-sort")?.addEventListener("change", (e) => { sortKey = e.target.value; render(); });
+          container.querySelector("#ts-only-sel")?.addEventListener("change", (e) => { onlySelected = Boolean(e.target.checked); render(); });
+          container.querySelector("#ts-only-sq")?.addEventListener("change", (e) => { onlySqueezed = Boolean(e.target.checked); render(); });
+          container.querySelector("#ts-only-stale")?.addEventListener("change", (e) => { onlyStale = Boolean(e.target.checked); render(); });
+          container.querySelector("#ts-q")?.addEventListener("input", (e) => {
+            searchQuery = e.target.value;
+            render();
+            const qEl = container.querySelector("#ts-q");
+            if (qEl) { qEl.focus(); qEl.setSelectionRange(qEl.value.length, qEl.value.length); }
+          });
+
+          container.querySelectorAll("[data-toggle-select]").forEach((btn) => {
+            btn.addEventListener("click", () => toggleSelect(btn.dataset.toggleSelect));
+          });
+          container.querySelectorAll("[data-unselect]").forEach((btn) => {
+            btn.addEventListener("click", () => toggleSelect(btn.dataset.unselect));
+          });
+          container.querySelector("#ts-clear-selected")?.addEventListener("click", () => {
+            selectedSet = new Set(storage.saveSelection([]));
+            setBanner("ok", "選定ウォッチリストをクリアしました");
+            render();
+          });
+          container.querySelector("#ts-copy-selected")?.addEventListener("click", () => {
+            transferJson = JSON.stringify({ selected_tickers: [...selectedSet] }, null, 2);
+            setBanner("ok", `選定${selectedSet.size}銘柄をJSON欄へ出力しました`);
+            render();
+          });
+
+          container.querySelector("#ts-gas-url")?.addEventListener("input", (e) => {
+            gasUrl = e.target.value;
+            storage.saveGasUrl(gasUrl);
+          });
+          container.querySelector("#ts-fetch-repo")?.addEventListener("click", () => fetchFromRepo());
+          container.querySelector("#ts-fetch-gas")?.addEventListener("click", () => fetchFromGasFallback());
+
+          container.querySelector("#ts-transfer")?.addEventListener("input", (e) => { transferJson = e.target.value; });
+          container.querySelector("#ts-export")?.addEventListener("click", () => {
+            const snaps = storage.listSnapshots().snapshots || [];
+            transferJson = ScannerIOMod.exportScannerJson(state, {
+              snapshots: snaps,
+              selectedTickers: [...selectedSet],
+            }).json;
+            setBanner("ok", "JSONバックアップ（選定同梱）を生成しました");
+            render();
+          });
+          container.querySelector("#ts-import")?.addEventListener("click", async () => {
+            try {
+              await applyImportedJsonText(transferJson, "pre_import", "manual JSON import", "JSON復元");
+            } catch (err) {
+              setBanner("err", err?.message || String(err));
+            }
+            render();
+          });
+          container.querySelector("#ts-download")?.addEventListener("click", () => {
+            const snaps = storage.listSnapshots().snapshots || [];
+            const json = ScannerIOMod.exportScannerJson(state, {
+              snapshots: snaps,
+              selectedTickers: [...selectedSet],
+            }).json;
+            const blob = new Blob([json], { type: "application/json" });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement("a");
+            a.href = url;
+            a.download = "trend_scanner_state.json";
+            a.click();
+            URL.revokeObjectURL(url);
+            setBanner("ok", "trend_scanner_state.json をダウンロードしました");
+            render();
+          });
+
+          container.querySelectorAll("[data-rollback]").forEach((btn) => {
+            btn.addEventListener("click", () => {
+              const rb = storage.rollbackToSnapshot(btn.dataset.rollback, state);
+              if (!rb.ok) setBanner("err", rb.error);
+              else {
+                state = rb.state;
+                setBanner("ok", `復元完了: ${rb.restored.id}`);
+              }
+              render();
+            });
+          });
+        }
+
+        render();
+        // 初回起動時に Pages 配信JSONを非ブロッキングで同期（失敗時は seed/localStorage を維持）
+        fetchFromRepo();
+      }
+
+      return { createScannerUI };
+    })();
+
+    // =========================================================================
+    // 5. Bootstrap (seed state with etf_core placeholders)
+    // =========================================================================
+    function createSeedState() {
+      return {
+        schema_version: "1.0.0",
+        mode: "trend_scanner_alert_only",
+        meta: {
+          as_of_date: "2026-12-31",
+          generated_at: "2026-12-31T00:00:00Z",
+          source: "seed_sample",
+          regime: null,
+          benchmark: "1306",
+          macro_ratios: [],
+          warnings: ["サンプル表示中（Pages JSON再読込で更新）"],
+        },
+        items: [
+          {
+            ticker: "1540",
+            name: "純金上場信託",
+            scope: "etf_core",
+            role: "hedge_commodity",
+            observed_at: "2026-12-30",
+            stale_days: 1,
+            price: 17340,
+            rs: { r5d: 0.2, r20d: 0.32, r60d: -12.51, vs_bench_20d: -1.48 },
+            mtf_stage: { stage: "STAGE_4_DOWN", reason: "price<SMA20<SMA60" },
+            volatility_squeeze: { range_ratio_20d: 0.86, is_squeezed: false },
+            ma_zscore: 0.02,
+            breakout: null,
+            flags: [],
+            spark_close_20d: [17545, 17340],
+          },
+        ],
+      };
+    }
+
+    function boot() {
+      const storage = ScannerStorageMod.createScannerStorage();
+      const loaded = storage.loadState();
+      const initialState = loaded.ok && loaded.state ? loaded.state : createSeedState();
+      if (!loaded.ok || !loaded.state) storage.saveState(initialState);
+      ScannerUIMod.createScannerUI(appEl, { storage, initialState });
+    }
+
+    try {
+      boot();
+    } catch (e) {
+      showBootError("boot", e);
+    }
+  </script>
+</body>
+</html>
 
