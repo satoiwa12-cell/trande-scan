@@ -1,1 +1,18 @@
+{
+  "benchmark": "1306",
+  "items": [
+    { "ticker": "1306", "yf_symbol": "1306.T", "name": "TOPIX連動型上場投信", "scope": "etf_core", "role": "benchmark_equity" },
+    { "ticker": "1489", "yf_symbol": "1489.T", "name": "NEXT FUNDS 日経平均高配当株50", "scope": "etf_core", "role": "defensive" },
+    { "ticker": "1540", "yf_symbol": "1540.T", "name": "純金上場信託", "scope": "etf_core", "role": "hedge_commodity" },
+    { "ticker": "1615", "yf_symbol": "1615.T", "name": "TOPIX銀行業上場投信", "scope": "etf_core", "role": "sector_cycle" },
+    { "ticker": "2243", "yf_symbol": "2243.T", "name": "GX 日経平均半導体 ETF", "scope": "etf_core", "role": "theme_tech" },
+    { "ticker": "200A", "yf_symbol": "200A.T", "name": "銘柄200A（ETF）", "scope": "etf_core", "role": "single_slot_etf" },
+    { "ticker": "2644", "yf_symbol": "2644.T", "name": "GX グローバル・リーダーズ ETF", "scope": "etf_core", "role": "commodity_food" },
+    { "ticker": "1570", "yf_symbol": "1570.T", "name": "NEXT FUNDS 日経平均レバレッジ・インデックス連動型上場投信", "scope": "etf_core", "role": "leverage_bull" },
+    { "ticker": "1357", "yf_symbol": "1357.T", "name": "NEXT FUNDS 日経平均ダブルインバース・インデックス連動型上場投信", "scope": "etf_core", "role": "inverse_hedge" },
+    { "ticker": "7203", "yf_symbol": "7203.T", "name": "トヨタ自動車", "scope": "equity_watch", "role": "swing_auto" },
+    { "ticker": "6758", "yf_symbol": "6758.T", "name": "ソニーグループ", "scope": "equity_watch", "role": "swing_tech" },
+    { "ticker": "8035", "yf_symbol": "8035.T", "name": "東京エレクトロン", "scope": "equity_watch", "role": "momentum_semi" }
+  ]
+}
 
