@@ -1,1 +1,48 @@
+name: Build Trend Scanner JSON
 
+on:
+  schedule:
+    - cron: "30 8 * * 1-5" # JST 17:30 (Mon-Fri)
+  workflow_dispatch:
+    inputs:
+      scope:
+        description: "ALL | etf_core | equity_watch"
+        required: false
+        default: "ALL"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run contract dry-run tests
+        run: python scripts/test_scanner_contract.py
+
+      - name: Build scanner_state.json with fallback merge
+        env:
+          SCANNER_SCOPE: ${{ github.event.inputs.scope || 'ALL' }}
+        run: |
+          python scripts/build_scanner_json.py \
+            --scope "$SCANNER_SCOPE" \
+            --prev docs/data/scanner_state.json \
+            --out docs/data/scanner_state.json
+
+      - name: Commit if changed
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add docs/data/scanner_state.json
+          if git diff --staged --quiet; then
+            echo "No changes"
+          else
+            git commit -m "chore(scanner): update scanner_state.json"
+            git push
+          fi
