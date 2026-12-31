@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import sys
 from pathlib import Path
 
@@ -15,7 +14,7 @@ def main() -> None:
     prev_items = b.load_prev_items(str(prev_path))
     assert prev_items, "prev_items is empty; check docs/data/scanner_state.json"
 
-    # Case A: 単銘柄（1540）だけ失敗、1306（ベンチマーク）は正常
+    benchmark, universe_items = b.load_universe(str(ROOT / "config" / "universe.json"))
     series_a = {
         "1306": {
             "closes": [410.0 + i * 0.1 for i in range(70)],
@@ -27,6 +26,9 @@ def main() -> None:
     }
     payload_a = b.build_payload(
         scope="etf_core",
+        benchmark=benchmark,
+        universe_items=universe_items,
+        extra_items=[],
         as_of_date="2026-12-31",
         series_map=series_a,
         prev_items=prev_items,
@@ -36,9 +38,11 @@ def main() -> None:
     print("[Case A] warnings:", payload_a["meta"]["warnings"])
     print("[Case A] 1540 price:", row_1540["price"], "flags:", row_1540["flags"], "reason:", row_1540["mtf_stage"]["reason"])
 
-    # Case B: ベンチマーク（1306）含むネットワーク全滅
     payload_b = b.build_payload(
         scope="etf_core",
+        benchmark=benchmark,
+        universe_items=universe_items,
+        extra_items=[],
         as_of_date="2026-12-31",
         series_map={},
         prev_items=prev_items,
@@ -51,4 +55,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-
