@@ -2,8 +2,8 @@
   "schema_version": "1.0.0",
   "mode": "trend_scanner_alert_only",
   "meta": {
-    "as_of_date": "2026-12-31",
-    "generated_at": "2026-12-31T09:14:13.849732+00:00",
+    "as_of_date": "2027-01-01",
+    "generated_at": "2027-01-01T09:17:15.364344+00:00",
     "source": "github_actions_yahoo_finance",
     "sources": {
       "primary_history": "yahoo_finance",
@@ -27,7 +27,7 @@
       "scope": "etf_core",
       "role": "benchmark_equity",
       "observed_at": "2026-12-30",
-      "stale_days": 1,
+      "stale_days": 2,
       "price": 419.29998779296875,
       "rs": {
         "r5d": 2.39,
@@ -49,7 +49,9 @@
         "squeeze_breakout": false,
         "ref_high_20d": 418.8
       },
-      "flags": [],
+      "flags": [
+        "stale_data"
+      ],
       "spark_close_20d": [
         418.79998779296875,
         411.20001220703125,
@@ -79,7 +81,7 @@
       "scope": "etf_core",
       "role": "defensive",
       "observed_at": "2026-12-30",
-      "stale_days": 1,
+      "stale_days": 2,
       "price": 3622.0,
       "rs": {
         "r5d": 2.99,
@@ -101,7 +103,9 @@
         "squeeze_breakout": false,
         "ref_high_20d": 3579.0
       },
-      "flags": [],
+      "flags": [
+        "stale_data"
+      ],
       "spark_close_20d": [
         3573.0,
         3527.0,
@@ -131,7 +135,7 @@
       "scope": "etf_core",
       "role": "hedge_commodity",
       "observed_at": "2026-12-30",
-      "stale_days": 1,
+      "stale_days": 2,
       "price": 17340.0,
       "rs": {
         "r5d": 0.2,
@@ -153,7 +157,9 @@
         "squeeze_breakout": false,
         "ref_high_20d": 18155.0
       },
-      "flags": [],
+      "flags": [
+        "stale_data"
+      ],
       "spark_close_20d": [
         17625.0,
         17485.0,
@@ -183,7 +189,7 @@
       "scope": "etf_core",
       "role": "sector_cycle",
       "observed_at": "2026-12-30",
-      "stale_days": 1,
+      "stale_days": 2,
       "price": 661.7999877929688,
       "rs": {
         "r5d": 2.3,
@@ -205,7 +211,9 @@
         "squeeze_breakout": false,
         "ref_high_20d": 709.4
       },
-      "flags": [],
+      "flags": [
+        "stale_data"
+      ],
       "spark_close_20d": [
         709.4000244140625,
         690.2000122070312,
@@ -235,7 +243,7 @@
       "scope": "etf_core",
       "role": "theme_tech",
       "observed_at": "2026-12-30",
-      "stale_days": 1,
+      "stale_days": 2,
       "price": 3748.0,
       "rs": {
         "r5d": 2.97,
@@ -257,7 +265,9 @@
         "squeeze_breakout": false,
         "ref_high_20d": 3921.0
       },
-      "flags": [],
+      "flags": [
+        "stale_data"
+      ],
       "spark_close_20d": [
         3729.0,
         3621.0,
@@ -287,7 +297,7 @@
       "scope": "etf_core",
       "role": "single_slot_etf",
       "observed_at": "2026-12-30",
-      "stale_days": 1,
+      "stale_days": 2,
       "price": 3122.0,
       "rs": {
         "r5d": 1.43,
@@ -309,7 +319,9 @@
         "squeeze_breakout": false,
         "ref_high_20d": 3396.0
       },
-      "flags": [],
+      "flags": [
+        "stale_data"
+      ],
       "spark_close_20d": [
         3396.0,
         3193.0,
@@ -339,7 +351,7 @@
       "scope": "etf_core",
       "role": "commodity_food",
       "observed_at": "2026-12-30",
-      "stale_days": 1,
+      "stale_days": 2,
       "price": 3005.0,
       "rs": {
         "r5d": 1.52,
@@ -361,7 +373,9 @@
         "squeeze_breakout": false,
         "ref_high_20d": 3230.0
       },
-      "flags": [],
+      "flags": [
+        "stale_data"
+      ],
       "spark_close_20d": [
         3230.0,
         3023.0,
@@ -391,7 +405,7 @@
       "scope": "etf_core",
       "role": "leverage_bull",
       "observed_at": "2026-12-30",
-      "stale_days": 1,
+      "stale_days": 2,
       "price": 57490.0,
       "rs": {
         "r5d": 2.84,
@@ -413,7 +427,9 @@
         "squeeze_breakout": false,
         "ref_high_20d": 58900.0
       },
-      "flags": [],
+      "flags": [
+        "stale_data"
+      ],
       "spark_close_20d": [
         58900.0,
         55650.0,
@@ -443,7 +459,7 @@
       "scope": "etf_core",
       "role": "inverse_hedge",
       "observed_at": "2026-12-30",
-      "stale_days": 1,
+      "stale_days": 2,
       "price": 2942.0,
       "rs": {
         "r5d": -2.94,
@@ -465,7 +481,9 @@
         "squeeze_breakout": false,
         "ref_high_20d": 3336.0
       },
-      "flags": [],
+      "flags": [
+        "stale_data"
+      ],
       "spark_close_20d": [
         2932.0,
         3097.0,
@@ -495,7 +513,7 @@
       "scope": "equity_watch",
       "role": "swing_auto",
       "observed_at": "2026-12-30",
-      "stale_days": 1,
+      "stale_days": 2,
       "price": 3627.0,
       "rs": {
         "r5d": 0.89,
@@ -517,7 +535,9 @@
         "squeeze_breakout": false,
         "ref_high_20d": 3595.0
       },
-      "flags": [],
+      "flags": [
+        "stale_data"
+      ],
       "spark_close_20d": [
         3447.0,
         3474.0,
@@ -547,7 +567,7 @@
       "scope": "equity_watch",
       "role": "swing_tech",
       "observed_at": "2026-12-30",
-      "stale_days": 1,
+      "stale_days": 2,
       "price": 4284.0,
       "rs": {
         "r5d": 0.52,
@@ -569,7 +589,9 @@
         "squeeze_breakout": false,
         "ref_high_20d": 4339.0
       },
-      "flags": [],
+      "flags": [
+        "stale_data"
+      ],
       "spark_close_20d": [
         4339.0,
         4247.0,
@@ -599,7 +621,7 @@
       "scope": "equity_watch",
       "role": "momentum_semi",
       "observed_at": "2026-12-30",
-      "stale_days": 1,
+      "stale_days": 2,
       "price": 8136.0,
       "rs": {
         "r5d": 0.93,
@@ -621,7 +643,9 @@
         "squeeze_breakout": false,
         "ref_high_20d": 9170.0
       },
-      "flags": [],
+      "flags": [
+        "stale_data"
+      ],
       "spark_close_20d": [
         9170.0,
         8536.0,
@@ -651,7 +675,7 @@
       "scope": "equity_watch",
       "role": "extra_watch",
       "observed_at": "2026-12-30",
-      "stale_days": 1,
+      "stale_days": 2,
       "price": 636.5999755859375,
       "rs": {
         "r5d": 1.51,
@@ -673,7 +697,9 @@
         "squeeze_breakout": false,
         "ref_high_20d": 641.6
       },
-      "flags": [],
+      "flags": [
+        "stale_data"
+      ],
       "spark_close_20d": [
         641.5999755859375,
         623.9000244140625,
